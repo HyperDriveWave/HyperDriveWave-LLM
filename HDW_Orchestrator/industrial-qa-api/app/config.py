@@ -23,7 +23,15 @@ class Settings:
     # 覆盖的是整段生成。并发时（llama 4 个槽位，WebUI 与对外 API 共享）
     # 单次耗时会翻几倍，这个值要留够。
     llm_timeout = float(os.getenv("HDW_LLM_TIMEOUT", "120"))
-    llm_max_tokens = int(os.getenv("HDW_LLM_MAX_TOKENS", "1536"))
+    # 单次生成的输出上限，**按模式分档**（见下面的 local_llm_max_tokens）。
+    # 这个键指的是**在线**那一档：deepseek-flash 能吃很大（1M 上下文 / 384k 输出），
+    # 而 8192 会把一份长材料答卷切成两半、多跑一轮"重发整个提示词 + 接着写"。
+    # 注意用 `or` 而不是 getenv 的默认值：compose 把一个没配的键透传成**空串**时，
+    # `int("")` 会直接抛异常。`os.getenv(...) or "1536"` 对「未设置」和「空串」都安全。
+    llm_max_tokens = int(os.getenv("HDW_LLM_MAX_TOKENS") or "1536")
+    # 本地那一档单独配。本地 Qwen 生成慢得多（L20 上约 60-80 t/s），
+    # 给它和在线一样的上限只会让它在跑飞时烧更多时间。默认值保持原来的行为。
+    local_llm_max_tokens = int(os.getenv("HDW_LOCAL_LLM_MAX_TOKENS") or "8192")
     llm_reasoning_effort = os.getenv("HDW_LLM_REASONING_EFFORT", "low")
     online_graph_top_k = int(os.getenv("HDW_ONLINE_GRAPH_TOP_K", "40"))
     local_graph_top_k = int(os.getenv("HDW_LOCAL_GRAPH_TOP_K", "10"))

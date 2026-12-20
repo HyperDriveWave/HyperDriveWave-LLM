@@ -264,6 +264,10 @@ services:
       HDW_EMBED_MAX_LENGTH: ${HDW_EMBED_MAX_LENGTH:-1024}
       HDW_RERANK_MAX_LENGTH: ${HDW_RERANK_MAX_LENGTH:-512}
       HDW_RERANK_CANDIDATES: ${HDW_RERANK_CANDIDATES:-50}
+      # 交叉编码器重排开关。CPU 上 50 条候选要 10~14s（同一次检索里 embed 0.1s、
+      # zvec 0.04s）——「远端 RAG 不可用 → 退回本机 CPU」那条路会被它拖成十几秒。
+      # CPU 部署设 false：按混合检索的 RRF 融合分排序（~0.2s/次），GPU 部署保持 true。
+      HDW_RAG_RERANK: ${HDW_RAG_RERANK:-true}
     volumes:
       - ../HDW_Engines:/models:ro
       - ${HDW_RUNTIME_ROOT:-../HDW_Runtime}/rag:/data/rag:ro
@@ -361,13 +365,25 @@ services:
       HDW_LLM_BASE_URL: ${HDW_LOCAL_LLM_BASE_URL:-http://host.docker.internal:1919/v1}
       HDW_LOCAL_LLM_BASE_URL: ${HDW_LOCAL_LLM_BASE_URL:-http://host.docker.internal:1919/v1}
       HDW_LOCAL_LLM_MODEL: ${HDW_LOCAL_LLM_MODEL:-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf}
+      # 本地推理服务若开了 --api-key（例如与公网 /LLM-API/ 共用同一个 llama-server），
+      # 离线调用要带这个钥匙；空 = 不带（老行为）。见 HDW_Engines/LLM_API/client.py。
+      HDW_LOCAL_LLM_API_KEY: ${HDW_LOCAL_LLM_API_KEY:-}
       HDW_LLM_MODE: ${HDW_LLM_MODE:-offline}
       HDW_ONLINE_LLM_BASE_URL: ${HDW_ONLINE_LLM_BASE_URL:-https://api.deepseek.com}
       HDW_ONLINE_LLM_MODEL: ${HDW_ONLINE_LLM_MODEL:-deepseek-flash}
       HDW_ONLINE_LLM_API_KEY: ${HDW_ONLINE_LLM_API_KEY:-}
       HDW_LLM_MAX_TOKENS: ${HDW_LLM_MAX_TOKENS:-8192}
+      # **必须在这里列出来**，否则 .env 里改了也不生效 —— compose 只透传
+      # environment 段里写明的键。本地的输出上限和在线分开配：在线能吃 384k，
+      # 本地生成慢得多，给同样的上限只会烧时间。
+      HDW_LOCAL_LLM_MAX_TOKENS: ${HDW_LOCAL_LLM_MAX_TOKENS:-8192}
       HDW_ONLINE_GRAPH_TOP_K: ${HDW_ONLINE_GRAPH_TOP_K:-40}
-      HDW_LOCAL_GRAPH_TOP_K: ${HDW_LOCAL_GRAPH_TOP_K:-10}
+      # 本地与在线取同一条数（40）。原先本地默认 10，是"本地慢、少取点"的
+      # 思路；但实测下来本地答得差的主要原因是**证据不够**，不是慢 ——
+      # 少给 30 条证据省下的那点时间，远抵不上答偏的代价。
+      # 注意 _graph_top_k 是 min(请求值, 这里的配置, 40)，所以想调大可以，
+      # 超过 40 无效。
+      HDW_LOCAL_GRAPH_TOP_K: ${HDW_LOCAL_GRAPH_TOP_K:-40}
       HDW_LLM_TIMEOUT: ${HDW_LLM_TIMEOUT:-120}
       HDW_CONTEXT_WINDOW_TOKENS: ${HDW_CONTEXT_WINDOW_TOKENS:-1000000}
       HDW_LOCAL_CONTEXT_WINDOW_TOKENS: ${HDW_LOCAL_CONTEXT_WINDOW_TOKENS:-262144}
@@ -383,6 +399,8 @@ services:
       # 检索路由与实时测点（见 README §7.4/§7.5）。这几项不影响默认行为，
       # 但必须在 environment 里显式透传，否则 .env 里怎么改都进不了容器。
       HDW_RETRIEVAL_ROUTER: ${HDW_RETRIEVAL_ROUTER:-true}
+      # 强约束检索：true 时无视规划器的「检索: no」，每问必检索知识库（默认 false）。
+      HDW_FORCE_RAG: ${HDW_FORCE_RAG:-false}
       HDW_LIVE_POINTS_MAX: ${HDW_LIVE_POINTS_MAX:-3}
       HDW_LIVE_POINT_CANDIDATES: ${HDW_LIVE_POINT_CANDIDATES:-5}
       HDW_LIVE_TIME_OFFSET_HOURS: ${HDW_LIVE_TIME_OFFSET_HOURS:-8}
@@ -575,14 +593,31 @@ services:
     restart: unless-stopped
     image: nginx:1.27-alpine
     profiles: ["web"]
+    environment:
+      # /LLM-API/ 反代的上游（原先写死在 nginx.conf 里的内网地址，改由 .env 提供）。
+      # 没配时给个不会让 nginx 起不来的占位值：/LLM-API/ 这条路径本来就要按部署配。
+      HDW_LLM_API_UPSTREAM: ${HDW_LLM_API_UPSTREAM:-http://127.0.0.1:8080}
+      # 只替换这一个键，别动 $host / $remote_addr 这类 nginx 自己的变量。
+      NGINX_ENVSUBST_FILTER: "^HDW_LLM_API_UPSTREAM$"
     volumes:
       - ../HDW_Frontend/industrial-webui/index.html:/usr/share/nginx/html/index.html:ro
-      - ../HDW_Frontend/industrial-webui/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      # 独立的备忘录页（公网 /Memo）。**刻意不并进 index.html**：
+      # 问答界面是生产入口，备忘录自己的迭代不该有任何把问答带坏的机会。
+      - ../HDW_Frontend/industrial-webui/memo.html:/usr/share/nginx/html/memo.html:ro
+      # nginx 模板：官方镜像会把 /etc/nginx/templates/*.template 用 envsubst 渲染到
+      # /etc/nginx/conf.d/（docker-entrypoint.d/20-envsubst-on-templates.sh）。
+      # 这样 /LLM-API/ 的上游地址由 HDW_LLM_API_UPSTREAM 提供，仓库里不写私网地址。
+      - ../HDW_Frontend/industrial-webui/nginx.conf:/etc/nginx/templates/default.conf.template:ro
       # 本地 JS 依赖。内网部署，**不能用 CDN**，所以 markdown 渲染器放本地。
       - ../HDW_Frontend/industrial-webui/lib:/usr/share/nginx/html/lib:ro
       - ../icons:/usr/share/nginx/html/icons:ro
       - ../HDW_Animation/aora-bot/emotion-ball/js:/usr/share/nginx/html/ball:ro
       - ../HDW_Frontend/FRP/certs:/etc/nginx/certs:ro
+      # 安卓手表端 APK 的分发目录（公网 /hdw-app.apk，见 nginx.conf 里那条精确匹配）。
+      # `app/` 整个目录被 .gitignore 锚定忽略，所以这里只有挂载点是公开的，安装包本身不进仓库。
+      # **挂目录而不是单个文件**：单文件 bind mount 锁 inode，换包后 `up -d` 会误判无变更，
+      # 必须 --force-recreate；挂目录后只要 `docker restart` 就能让新包生效。
+      - ../app/out:/usr/share/nginx/html/downloads:ro
     ports:
       - "${HDW_WEBUI_BIND:-0.0.0.0}:${HDW_WEBUI_PORT:-3000}:8080"
       - "${HDW_WEBUI_BIND:-0.0.0.0}:${HDW_WEBUI_TLS_PORT:-8443}:8443"

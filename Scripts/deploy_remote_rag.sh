@@ -78,22 +78,22 @@ step "探测 GPU"
 detect_gpu
 info "GPU：$HDW_GPU_COUNT 张"
 
-# 服务数量按实际卡数定，不硬凑成 2 个：
-#   · 0 卡 —— 起 1 个 CPU 服务（**必须去掉 device reservation**，否则容器直接起不来）
-#   · 1 卡 —— 起 1 个（在同一张卡上跑两个容器只会互相抢，吞吐反而更差）
-#   · 2 卡 —— 起 2 个，各占一张
+# **一台远端机 = 一个 RAG 节点**（2026-10-29 起；原来的"多卡起 2 个"模式已删除）。
+#
+# 曾经按卡数起 1～2 个服务，代价是：两份 zvec 副本、每次入库两次全量重建、
+# 主站要按 8001/8003 轮询、任何一个节点挂掉都会让一半查询超时。而单卡上跑两个
+# 容器只会互相抢显存，多卡分摊带来的吞吐提升远不值这些复杂度。
+# 现在的口径：**要扩容就再部署一台机器**，在 HDW_RAG_REMOTE_URLS 里加地址，
+# 不要再在同一台机器上叠第二个容器。
+#
+# 0 卡时仍起 1 个 CPU 服务（**必须去掉 device reservation**，否则容器直接起不来）。
+RAG_SERVICES=1
 if [ "$HDW_GPU_COUNT" -eq 0 ]; then
-  RAG_SERVICES=1
   USE_GPU=0
-  warn "没有 NVIDIA 卡：将以 CPU 模式起 1 个 RAG 服务（嵌入/重排会明显变慢）"
-elif [ "$HDW_GPU_COUNT" -eq 1 ]; then
-  RAG_SERVICES=1
-  USE_GPU=1
-  info "单卡 → 起 1 个 RAG 服务（占满这张卡，不硬凑第二个）"
+  warn "没有 NVIDIA 卡：将以 CPU 模式起 RAG 服务（嵌入/重排会明显变慢）"
 else
-  RAG_SERVICES=2
   USE_GPU=1
-  info "多卡（$HDW_GPU_COUNT）→ 起 2 个 RAG 服务，各占 GPU 0 / GPU 1"
+  info "单节点模式：RAG 服务占 GPU 0（检测到 $HDW_GPU_COUNT 张卡，只用第 1 张）"
 fi
 
 if [ "$USE_GPU" = "1" ]; then
@@ -342,7 +342,8 @@ if [ "$FAIL" -gt 0 ]; then
 fi
 
 # 主站必须把远端地址配成**完全一致**的列表。
-# 单卡时若主站还列着 8003，每次问答都有一半请求打到不存在的端口，
+# 现在的部署是"一台机一个节点"，所以主站这一行应当**只有一个地址**；
+# 多写一个（比如还留着历史的 8003）会让一半查询打到不存在的端口，
 # 每个都要吃一次 HDW_RAG_CONNECT_TIMEOUT（默认 3s）。
 URLS=""
 for i in $(seq 0 $((RAG_SERVICES - 1))); do

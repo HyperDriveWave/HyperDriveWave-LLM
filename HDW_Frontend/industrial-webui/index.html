@@ -1532,6 +1532,11 @@
     }
 
     .ingest-progress-heading strong {
+      /* flex 子项的默认 min-width 是 auto（等于内容宽度）。少了下面两行，
+         `text-overflow: ellipsis` 根本不生效 —— 失败时的超长报错会把这块面板撑爆，
+         把整个页面布局顶乱。 */
+      flex: 1 1 auto;
+      min-width: 0;
       overflow: hidden;
       color: var(--ink);
       font-size: 12px;
@@ -1573,6 +1578,37 @@
 
     .ingest-progress-meta span:last-child {
       text-align: right;
+    }
+
+    /* 失败详情：默认收起，展开后**自己滚动**，不参与页面布局的撑高。
+       报错是完整 traceback（几十行），以前直接铺在页面上，整个页面都被顶乱。 */
+    .ingest-error-detail {
+      border-top: 1px dashed var(--line);
+      padding-top: 8px;
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .ingest-error-detail summary {
+      cursor: pointer;
+      user-select: none;
+      color: #c94343;
+      font-weight: 600;
+    }
+
+    .ingest-error-detail pre {
+      margin: 8px 0 0;
+      padding: 10px;
+      max-height: 220px;
+      overflow: auto;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--ink);
+      font: 11px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      white-space: pre-wrap;
+      word-break: break-word;
+      overscroll-behavior: contain;
     }
 
     .mcp-page {
@@ -2384,6 +2420,12 @@
     }
 
     .ingest-job-status {
+      /* 这一行只放**摘要**。完整 traceback 在上方进度面板的「查看完整报错」里，
+         这里再铺一遍就会把左侧面板撑得很高、把整页顶乱。 */
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
       min-height: 62px;
       margin-top: 12px;
       padding: 10px 11px;
@@ -3428,6 +3470,10 @@
                 <span id="ingestProgressCount">尚未开始</span>
                 <span id="ingestProgressCurrent">无当前文档</span>
               </div>
+              <details id="ingestErrorDetail" class="ingest-error-detail" hidden>
+                <summary>查看完整报错</summary>
+                <pre id="ingestErrorText"></pre>
+              </details>
             </div>
             <div class="ingest-layout">
               <section class="ingest-panel" aria-label="上传并入库">
@@ -3976,6 +4022,8 @@
     const ingestProgressBar = document.querySelector("#ingestProgressBar");
     const ingestProgressCount = document.querySelector("#ingestProgressCount");
     const ingestProgressCurrent = document.querySelector("#ingestProgressCurrent");
+    const ingestErrorDetail = document.querySelector("#ingestErrorDetail");
+    const ingestErrorText = document.querySelector("#ingestErrorText");
     const knowledgeDocuments = document.querySelector("#knowledgeDocuments");
     const documentCount = document.querySelector("#documentCount");
     const documentSearchInput = document.querySelector("#documentSearchInput");
@@ -5258,10 +5306,33 @@
       return total ? `${completed.toLocaleString()} / ${total.toLocaleString()} ${unit}` : "尚未统计";
     }
 
+    // 报错是完整 traceback（几十行）。以前**原样铺进 4 个位置**（顶部状态条、
+    // 进度标题、"当前"行、左下状态行），把整个页面撑得错位。
+    // 现在的口径：界面上只放**一行摘要**，完整内容收进「查看完整报错」里自己滚动。
+    function shortenIngestText(value, limit = 140) {
+      const text = String(value || "").replace(/\s+/g, " ").trim();
+      if (text.length <= limit) return text;
+      return `${text.slice(0, limit - 1)}…`;
+    }
+
+    function summarizeIngestError(job) {
+      const raw = String(job?.error || job?.message || "");
+      if (!raw) return "";
+      const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      // 优先取最后一条「XxxError: ...」，那才是真正的原因；
+      // 抓不到就退回最后一行非空内容。
+      const exceptionLine = [...lines]
+        .reverse()
+        .find((line) => /^[A-Za-z_][\w.]*(Error|Exception)\b/.test(line));
+      return shortenIngestText(exceptionLine || lines[lines.length - 1] || raw);
+    }
+
     function renderIngestProgress(job) {
       if (!job) {
         ingestProgressPanel.hidden = true;
         ingestProgressPanel.classList.remove("is-error");
+        ingestErrorDetail.hidden = true;
+        ingestErrorText.textContent = "";
         return;
       }
       const progress = job.progress || {};
@@ -5270,18 +5341,28 @@
       const failed = job.status === "failed";
       ingestProgressPanel.hidden = false;
       ingestProgressPanel.classList.toggle("is-error", failed);
-      ingestProgressStage.textContent = job.message || ingestStageText(progress.stage || job.stage);
+      ingestProgressStage.textContent = failed
+        ? summarizeIngestError(job) || ingestStageText(progress.stage || job.stage) || "任务失败"
+        : job.message || ingestStageText(progress.stage || job.stage);
       ingestProgressPercent.textContent = `${Math.round(percent)}%`;
       ingestProgressBar.style.width = `${percent}%`;
       ingestProgressCount.textContent = progressCountText(progress);
       ingestProgressCurrent.textContent = progress.current_document
         ? `当前：${progress.current_document}`
-        : failed && job.error
-          ? job.error
+        : failed
+          ? "当前：任务失败"
           : job.status === "completed"
             ? "当前：全部完成"
             : "当前：等待处理";
       ingestProgressBar.style.background = failed ? "#c94343" : "var(--blue)";
+      // 完整报错只放这一处：默认收起，展开后 max-height + overflow 自己滚。
+      const fullError = failed ? String(job.error || job.message || "").trim() : "";
+      ingestErrorDetail.hidden = !fullError;
+      // 轮询会反复调用本函数；文本没变就别动，免得把用户展开的面板又收起来。
+      if (ingestErrorText.textContent !== fullError) {
+        ingestErrorText.textContent = fullError;
+        ingestErrorDetail.open = false;
+      }
     }
 
     function applyIngestJobState(job) {
@@ -5295,9 +5376,14 @@
         return;
       }
       const state = job.status === "failed" ? "error" : running ? "running" : "";
-      setIngestPipelineState(job.message || ingestStageText(job.stage), state);
+      setIngestPipelineState(
+        job.status === "failed" ? "任务失败" : job.message || ingestStageText(job.stage),
+        state,
+      );
       ingestJobStatus.classList.toggle("is-error", job.status === "failed");
-      ingestJobStatus.textContent = job.error || job.message || ingestStageText(job.stage);
+      ingestJobStatus.textContent = job.status === "failed"
+        ? `任务失败：${summarizeIngestError(job) || "未知错误"}（完整报错见上方「查看完整报错」）`
+        : job.message || ingestStageText(job.stage);
       updateKnowledgeResetButton();
     }
 
@@ -5699,6 +5785,80 @@
       }
       // 流结束了却没拿到 result：连接被中途掐断
       throw new Error("连接中断，未收到完整回答");
+    }
+
+    /**
+     * 把浏览器的原生报错翻成人话。
+     *
+     * `fetch()` 被拒时抛的是原生 `TypeError`，文案随内核而异：WebKit 是
+     * `Load failed`、Chromium 是 `Failed to fetch`。这句话对用户毫无意义，
+     * 而它以前是**直接进回答正文并存盘**的（见 ask 的 catch）。这里统一翻译，
+     * 并且带上"下一步怎么办"。
+     *
+     * 返回空串表示"不该打扰用户"（主动中断），调用方据此静默。
+     */
+    function isNetworkError(error) {
+      const message = String((error && error.message) || error || "");
+      return /load failed|failed to fetch|networkerror|network error|err_/i.test(message);
+    }
+
+    function humanizeError(error) {
+      if (isNetworkError(error)) {
+        return "网络中断：与服务器的连接被掐断了。你的问题已经留在对话里，可以直接重发。";
+      }
+      const message = String((error && error.message) || error || "");
+      if (/abort/i.test(message)) return "";
+      return message || "未知错误";
+    }
+
+    function newRequestId() {
+      try {
+        if (window.crypto && window.crypto.randomUUID) return window.crypto.randomUUID();
+        const bytes = new Uint8Array(16);
+        window.crypto.getRandomValues(bytes);
+        return Array.from(bytes, (x) => x.toString(16).padStart(2, "0")).join("");
+      } catch (error) {
+        return `r${Date.now()}${Math.floor(Math.random() * 1e6)}`;
+      }
+    }
+
+    const wait = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
+
+    /**
+     * 断流之后，把服务端**已经算好的**答案取回来。
+     *
+     * 为什么值得单独做这一条：客户端断流时服务端并不会停 —— `_stream_until`
+     * 用 `asyncio.shield` 保住了生成任务，它会跑到底并把答案放进短期缓存。
+     * 实测发生过：服务端日志打出 `POST /qa/query 200 OK`，客户端却在第 79 秒
+     * 拿到 `Load failed`，答案算出来了没人收。重生一次是让它**白算第二遍**，
+     * 取回才是对的。
+     *
+     * **404 是常态不是异常**（服务端还在生成），所以要轮询到预算用尽。
+     * 取回成功返回 result，超时返回 null。
+     */
+    async function recoverAnswer(requestId, pending, budgetMs = 150000) {
+      const startedAt = Date.now();
+      // 先等两秒：断流往往比服务端算完早得多，立刻问必然扑空。
+      await wait(2000);
+      while (Date.now() - startedAt < budgetMs) {
+        try {
+          const response = await fetch(
+            `/api/qa/recover?request_id=${encodeURIComponent(requestId)}`,
+          );
+          if (response.ok) {
+            const data = await response.json().catch(() => ({}));
+            if (data.result) return data.result;
+          } else if (response.status !== 404) {
+            return null;   // 401/500 之类耗着没意义，直接认输
+          }
+        } catch (error) {
+          // 网络还没恢复，继续试
+        }
+        const waited = Math.round((Date.now() - startedAt) / 1000);
+        setPendingText(pending, `连接中断，正在找回服务端算好的答案…（已等 ${waited} 秒）`);
+        await wait(2500);
+      }
+      return null;
     }
 
     async function readResponse(response) {
@@ -7287,6 +7447,17 @@
       }
     }
 
+    // 正在进行中的问答请求。页面要走（关页 / 刷新 / 切走）时用它**主动中断**——
+    // 用户自己离开不是失败，不该报错、更不该落盘。
+    // 以前没有这一条：用户一刷新，进行中的 fetch 被中止 → 走进 catch →
+    // 把「请求失败」当成一条回答存进会话，于是每次刷新都再看到它一次。
+    // 用**一个**监听器 + 一个登记位，而不是每次提问都 addEventListener
+    // —— 后者会随提问次数累积，而旧 controller 早就 settle 了，纯属泄漏。
+    let activeQA = null;
+    window.addEventListener("pagehide", () => {
+      if (activeQA) activeQA.onLeave();
+    });
+
     async function ask(text, imageAttachments = []) {
       const conversation = activeConversationData;
       const userMessage = addMessage(text, "user", false, "39", imageAttachments);
@@ -7328,10 +7499,20 @@
       sendButton.dataset.busy = "true";
       updateSendButton();
 
-      try {
+      const requestId = newRequestId();
+      const controller = new AbortController();
+      let leaving = false;
+      // 登记为"当前进行中的问答"，供全局 pagehide 监听中断（见上方 activeQA）。
+      // 同时只会有一次问答 —— 发送键在 busy 期间是禁用的。
+      activeQA = { onLeave: () => { leaving = true; controller.abort(); } };
+
+      // 一次完整的「发问 → 读流」。抽成函数是为了网络层失败时能重生一次。
+      let gotResponse = false;
+      const runQA = async () => {
         const response = await fetch("/api/qa/query", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
           body: JSON.stringify({
             question: text,
             top_k: 40,
@@ -7358,9 +7539,12 @@
             // 会在这期间一个字节都不发，被浏览器或中间代理当死连接掐掉——
             // 实测发生过一次「请求失败：Load failed」，而服务端其实返回了 200。
             stream: true,
+            // 服务端据此把这条答案存进短期缓存，供断流后取回（见 recoverAnswer）
+            request_id: requestId,
           }),
         });
-        const data = await readQAStream(response, (event) => {
+        gotResponse = true;   // 响应头到手了：之后断流走「找回」，不走「重生」
+        return readQAStream(response, (event) => {
           // **文案里不要带省略号**：`.thinking-text::after` 已经有一个带动画的
           // 省略号（`content: "..."`，是这个等待状态的设计），再加一个就成了
           // 「……」。那种「文字自带省略号 + CSS 再补一个」的写法在本文件里只有
@@ -7372,6 +7556,42 @@
           setPendingText(pending, stepText);
           pushProgressStep(stepText);
         });
+      };
+
+      try {
+        let qaResult = null;
+        let lastError = null;
+        for (let attempt = 0; attempt < 2 && !qaResult; attempt += 1) {
+          try {
+            qaResult = await runQA();
+            break;
+          } catch (error) {
+            if (leaving) return;   // 用户自己走了，不算失败
+            // **只有「从没连上」才值得立刻重生。** 流中断不重生 —— 服务端多半
+            // 还在生成（shield 保住了任务），重生等于让它白算两遍；那条路交给
+            // recoverAnswer 去把已经算好的答案取回来。
+            if (attempt === 0 && !gotResponse && isNetworkError(error)) {
+              setPendingText(pending, "网络中断，正在重试…");
+              await wait(1000);
+              continue;
+            }
+            lastError = error;
+            break;
+          }
+        }
+        let triedRecover = false;
+        if (!qaResult && gotResponse) {
+          triedRecover = true;
+          qaResult = await recoverAnswer(requestId, pending);
+        }
+        if (!qaResult) {
+          throw triedRecover
+            ? new Error("连接中断，服务端这条答案没能取回（可能还没算完，或缓存已过期）。"
+                        + "你的问题已经留在对话里，可以直接重发。")
+            : (lastError || new Error("未收到回答"));
+        }
+        if (triedRecover) showNotice("连接中断，已取回服务端算好的答案。");
+        const data = qaResult;
         // 明细是等待期的东西，答案一出来就该让位。
         progressSteps.remove();
         stopThinking(pending);
@@ -7428,26 +7648,31 @@
         serviceStatus.textContent = "服务在线";
       } catch (error) {
         stopThinking(pending);
-        const answer = `请求失败：${error.message}`;
+        const shown = humanizeError(error);
+        // 主动中断（关页/刷新）翻出来是空串：不提示、不留痕，安静收场。
+        if (!shown) return;
         // 错误信息是任意字符串，可能含反引号或星号，必须保持纯文本
-        pending.content.textContent = answer;
+        pending.content.textContent = shown;
         setMessageEmotion(pending, "34", "回答失败");
-        showNotice(answer);
-        // 保留提问与失败气泡。原先这里会把用户刚发出的提问从对话里删掉并存盘，
-        // 一次上游抖动就丢掉用户输入；失败留痕，用户可直接重问。
-        conversation?.messages.push({
-          role: "assistant",
-          content: answer,
-          citations: [],
-          graph_context: [],
-          emotion_id: "34",
-          created_at: new Date().toISOString(),
-        });
+        showNotice(shown);
+        // **失败不写进 messages，也不存盘。**
+        //
+        // 旧版这里把 `请求失败：${error.message}` 当成一条 assistant 消息 push
+        // 进去并保存 —— 后果是**一次失败之后，每次刷新那条会话都会再看到它**
+        // （磁盘上留过两条实证），而且它还会作为上下文发给模型。失败不是回答，
+        // 不能占回答的位置。
+        //
+        // 用户的问题在 ask 开头就存过了（`saveConversationData`），所以刷新之后
+        // 问题还在，直接重发即可 —— 不会丢输入，这正是当初 push 想保住的东西。
+        // 失败气泡留在屏幕上（纯 DOM），刷新即消失，这就是它该有的寿命。
         updateContextGauge();
-        await saveConversationData(conversation);
         stateDot.classList.remove("is-online");
         serviceStatus.textContent = "服务异常";
       } finally {
+        // 明细是等待期的东西。失败路径上它还没被摘掉（成功路径在 try 里摘），
+        // 不摘的话它会一直挂在失败气泡下面。remove() 对已摘除的节点是空操作。
+        progressSteps.remove();
+        activeQA = null;
         sendButton.dataset.busy = "false";
         updateSendButton();
         question.focus();

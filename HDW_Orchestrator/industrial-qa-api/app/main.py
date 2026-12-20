@@ -7,9 +7,12 @@ import json
 import math
 import os
 import re
+import shutil
 import threading
 import time
+import uuid
 import asyncio
+from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Literal
@@ -17,7 +20,7 @@ from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from hdw_auth import AuthError, AuthStore
@@ -67,6 +70,10 @@ class QARequest(BaseModel):
     client_time: str | None = Field(default=None, max_length=64)
     # 默认 False：老的调用方（含 /v1/chat/completions 的内部转发）行为不变。
     stream: bool = False
+    # 客户端生成的本次请求标识。带上它，服务端才会把答案放进短期缓存，
+    # 让**断流之后**的客户端能取回（见 _remember_answer / GET /qa/recover）。
+    # 可选：不带的调用方不缓存，行为与改动前一致。
+    request_id: str | None = Field(default=None, max_length=64)
 
 
 class InternalQARequest(BaseModel):
@@ -143,9 +150,32 @@ class LocalModelPatch(BaseModel):
     loaded: bool
 
 
+class MemoPayload(BaseModel):
+    """一条便签。图片与问答附件同形（base64 data URL），复用同一套校验。
+
+    `body_md` 是**原始 Markdown**，服务端不渲染——WebUI 和手表各自用同一份
+    markdown.js 渲染，两边口径天然一致。
+    """
+
+    title: str = Field(default="", max_length=200)
+    body_md: str = Field(default="")
+    # 备忘录的图片上限比问答附件宽：PDF 正文里的插图可能十几张，
+    # 而它们是落在磁盘上、由 /memo/{id}/image/{i} 单张取的，不占 JSON 体积。
+    images: list[ImageAttachment] = Field(default_factory=list, max_length=20)
+
+
 _IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _MODEL_CONFIG_VERSION = 2
+# 便签 id 由服务端生成（uuid4 hex），这里只做防御性校验，防止 ../ 之类的路径穿越。
+_MEMO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# 单条正文上限。够放整本规程，又不至于让列表/详情接口把内存打爆。
+# 客户端也要拦，别等撞到 nginx 的 64 MB 才报错。
+_MAX_MEMO_BODY_BYTES = 2 * 1024 * 1024
+# 便签放在 <chatdata>/<user_code>/memo/ 下。**必须是子目录**：
+# GET /conversations 是 glob("*.json") 非递归的，放根目录会被当成会话列出来。
+_MEMO_DIR_NAME = "memo"
+_memo_lock = threading.Lock()
 
 
 def _default_model_config() -> dict[str, Any]:
@@ -370,6 +400,21 @@ def _context_window_from_settings(mode: Literal["online", "offline"]) -> int:
     return settings.context_window_tokens if mode == "online" else settings.local_context_window_tokens
 
 
+def _max_tokens_from_settings(mode: Literal["online", "offline"]) -> int:
+    """单次生成的输出上限，按模式取。
+
+    和上面的上下文窗口是同一个思路：**两档模型的容量差着数量级**，
+    用一个值服务两边，只能取小的那个 —— 于是在线被本地拖住。
+    在线（deepseek-flash）1M 上下文 / 384k 输出，本地 Qwen 是 262144 / 慢得多。
+
+    值本身的意义：它只是**单次**的上限，被截断还有 `_answer_to_the_end`
+    自动续写（最多 `HDW_ANSWER_CONTINUE_MAX` 轮）。所以调大不会让模型
+    无休止地写下去，只是少一次"重发整个提示词 + 接着写"的往返 ——
+    那份提示词现在是 142 条证据，重发一次并不便宜。
+    """
+    return settings.llm_max_tokens if mode == "online" else settings.local_llm_max_tokens
+
+
 async def _local_runtime_info(base_url: str) -> dict[str, Any]:
     endpoint = base_url.rstrip("/")
     if endpoint.endswith("/v1"):
@@ -557,6 +602,130 @@ def _conversation_summary(conversation_id: str, data: dict[str, Any]) -> dict[st
         "updated_at": conversation["updated_at"],
         "message_count": len(conversation["messages"]),
     }
+
+
+# ── 备忘录（手表端只读）────────────────────────────────────────────
+# 存在 <chatdata>/<user_code>/memo/<memo_id>/ 下：
+#   meta.json     标题、正文 Markdown、图片元信息
+#   img-<i>.<ext>  图片字节
+# **必须是 memo/ 子目录**：GET /conversations 用的是 glob("*.json") 非递归，
+# 放在用户根目录会被当成一个会话列出来。
+_IMAGE_EXT = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+
+
+def _user_memo_root(user_code: str) -> Path:
+    if not _USER_CODE_RE.fullmatch(user_code):
+        raise HTTPException(status_code=400, detail="invalid user code")
+    return settings.chatdata_root / user_code / _MEMO_DIR_NAME
+
+
+def _memo_dir(user_code: str, memo_id: str) -> Path:
+    if not _MEMO_ID_RE.fullmatch(memo_id):
+        raise HTTPException(status_code=400, detail="invalid memo id")
+    return _user_memo_root(user_code) / memo_id
+
+
+def _memo_excerpt(body: str, limit: int = 200) -> str:
+    return " ".join(body.split())[:limit]
+
+
+def _memo_summary(memo_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    body = str(data.get("body_md") or "")
+    return {
+        "id": memo_id,
+        "title": str(data.get("title") or "").strip() or "未命名便签",
+        "excerpt": _memo_excerpt(body),
+        "chars": len(body),
+        "image_count": len(data.get("images") or []),
+        "created_at": data.get("created_at") or "",
+        "updated_at": data.get("updated_at") or data.get("created_at") or "",
+    }
+
+
+def _memo_detail(memo_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    detail = _memo_summary(memo_id, data)
+    detail["body_md"] = str(data.get("body_md") or "")
+    detail["images"] = [
+        {key: item.get(key) for key in ("name", "mime_type", "bytes")}
+        for item in (data.get("images") or [])
+        if isinstance(item, dict)
+    ]
+    return detail
+
+
+def _read_memo(user_code: str, memo_id: str) -> dict[str, Any]:
+    path = _memo_dir(user_code, memo_id) / "meta.json"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="memo not found")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=500, detail=f"memo file is invalid: {exc}") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=500, detail="memo file must contain an object")
+    data.setdefault("title", "")
+    data.setdefault("body_md", "")
+    data.setdefault("images", [])
+    data.setdefault("created_at", "")
+    data.setdefault("updated_at", data.get("created_at") or "")
+    return data
+
+
+def _write_memo(
+    user_code: str,
+    memo_id: str,
+    payload: MemoPayload,
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """整条写入。图片按整条替换：先把旧 img-* 清掉，避免上次 3 张这次 1 张时残留。"""
+    body_md = payload.body_md
+    if len(body_md.encode("utf-8")) > _MAX_MEMO_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="memo body is larger than 2 MB")
+    # 复用问答附件的同一套校验（MIME 白名单 / 10 MB 单张 / base64 合法性），
+    # 校验通过后再解码成字节落盘。
+    validated = _validate_image_attachments(payload.images)
+    directory = _memo_dir(user_code, memo_id)
+    with _memo_lock:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            for stale in directory.glob("img-*"):
+                stale.unlink(missing_ok=True)
+            entries: list[dict[str, Any]] = []
+            for index, item in enumerate(validated):
+                mime_type = item["mime_type"]
+                prefix = f"data:{mime_type};base64,"
+                blob = base64.b64decode(item["data_url"][len(prefix):])
+                filename = f"img-{index}{_IMAGE_EXT[mime_type]}"
+                (directory / filename).write_bytes(blob)
+                entries.append({
+                    "name": item["name"],
+                    "mime_type": mime_type,
+                    "file": filename,
+                    "bytes": len(blob),
+                })
+            now = _now_iso()
+            meta = {
+                "id": memo_id,
+                "title": payload.title.strip()[:200],
+                "body_md": body_md,
+                "images": entries,
+                "created_at": created_at or now,
+                "updated_at": now,
+            }
+            temporary = directory / ".meta.json.tmp"
+            temporary.write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            temporary.replace(directory / "meta.json")
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail=f"memo write failed: {exc}") from exc
+    return meta
 
 
 def _check_auth(authorization: str | None) -> None:
@@ -780,7 +949,10 @@ async def _mcp_call_tool(name: str, arguments: dict[str, Any]) -> Any:
 _PLANNER_PROMPT = (
     "你是检索规划器。现在是 {now}（北京时间，{shift}）。\n"
     "针对用户问题输出五行，不要解释、不要多余文字。用不到的写「无」：\n"
-    "检索: yes 或 no   —— 是否需要查工业文档知识库（规程、参数、故障、操作、标准）\n"
+    "检索: yes 或 no   —— 是否需要查知识库。知识库既含运行规程、技术措施、安全规定、\n"
+    "      参数、故障、操作、标准，也含**公司管理制度**（人事、薪酬、休假、保密等）；\n"
+    "      只要是「按公司文档/规定怎么办、是什么」就填 yes；\n"
+    "      闲聊、问模型/系统身份或能力、与公司资料无关的才填 no\n"
     "测点: <关键词>[、<关键词>] 或 无   —— 是否需要读测点**当前值**\n"
     "历史: <关键词>|<起始日期>|<结束日期> 或 无   —— 是否需要测点**历史序列**\n"
     "趋势: <关键词>|<起始日期>|<结束日期>|<采样间隔秒> 或 无   —— 是否需要测点**变化趋势**\n"
@@ -795,6 +967,8 @@ _PLANNER_PROMPT = (
     "· 日期一律写成 YYYY-MM-DD，相对时间按上面的当前时刻换算；不确定结束日期就用今天。\n"
     "· 趋势的采样间隔按问题的时间跨度选：一天用 300，三天用 900，一周用 1800。\n"
     "· 日志只在对方明确问运行记录时填；问规程、原理、参数含义时填「无」。\n"
+    "· 公司管理制度/办法/规定（薪酬、休假、人事、保密等）也是知识库内容 → 检索: yes；\n"
+    "  只有闲聊、问模型/系统本身（「你是什么模型」「你能做什么」）才填 no。\n"
     "· **班次**：白班 08:30~16:30、中班 16:30~23:30、夜班 前日23:30~今日08:30。\n"
     "  对方说「今天白班」「昨晚夜班」这类**带班次**的说法时，日期照常按日期段写，\n"
     "  班次写在第四段（白班／中班／夜班）；不指定班次就写「-」。\n"
@@ -810,6 +984,18 @@ _PLANNER_PROMPT = (
     "  「给水／凝结水」「进口／出口」这类词决定了是哪一个测点，去掉就串号了。\n"
     "· 测点最多 3 个，其余各项最多 1 个。\n"
     "示例：\n"
+    "  问：婚假有几天，什么时候给\n"
+    "  检索: yes\n"
+    "  测点: 无\n"
+    "  历史: 无\n"
+    "  趋势: 无\n"
+    "  日志: 无\n"
+    "  问：你是什么模型\n"
+    "  检索: no\n"
+    "  测点: 无\n"
+    "  历史: 无\n"
+    "  趋势: 无\n"
+    "  日志: 无\n"
     "  问：一号机凝汽器水位多少，然后结合知识库回答\n"
     "  检索: yes\n"
     "  测点: 凝汽器液位\n"
@@ -1728,6 +1914,13 @@ def _unsupported_numbers(answer: str, evidence_text: str) -> list[str]:
 # 一个用例。词表对换种问法就失效，而且规则散落在这里长不了。
 # README 的「设计要点」里已经为路由写过同样的结论：不用关键词启发式。
 _VISION_FORCE_RAG = os.getenv("HDW_VISION_FORCE_RAG", "true").lower() != "false"
+# 强约束检索：不管规划器怎么判，本轮都检索知识库（单方向：只把 False 拉回 True）。
+# 实测规划器会把「婚假有几天」「探亲假怎么休」这类**非工业文档**（人事制度）的问题
+# 判成「不需要检索」——prompt 里「工业文档知识库（规程、参数、故障、操作、标准）」
+# 这个举例太窄，模型据此把公司制度类问题划走了 → 走 skip_retrieval → 模型拿自身
+# 常识作答（「法定婚假…」），而公司《工作时间与假期管理制度》里写的是 3 天。
+# 默认 false 保持原行为；部署上置 true 即「每问必检索」。
+_FORCE_RAG = os.getenv("HDW_FORCE_RAG", "false").lower() != "false"
 
 
 def _no_thinking_kwargs(mode: str) -> dict[str, Any]:
@@ -2823,6 +3016,12 @@ async def _retrieve_planned(
         forced_reason = "本轮带图"
         intent["needs_rag"] = True
 
+    # 强约束：HDW_FORCE_RAG=true 时忽略规划器的「检索: no」判断，每问必检索。
+    # 和上面一样是单向覆写：只把 False 拉回 True，永不反向。
+    if _FORCE_RAG and not intent["needs_rag"]:
+        forced_reason = forced_reason or "HDW_FORCE_RAG 强约束"
+        intent["needs_rag"] = True
+
     preloaded: tuple[dict[str, Any], list[str]] | None = None
     if not intent["needs_rag"]:
         # 不检索文档，日志就是答案主体（问「今天有什么事」这类）——
@@ -2902,8 +3101,19 @@ async def _retrieve_planned(
     # 所以多路的耗时就是「路数 × 单请求延迟」，两条路径都逃不掉：
     #     10 路   生产路径 2.36 s      本机回退 75.5 s
     # 远端一挂，同一串数字涨 32 倍——正好在用户等答案的时候雪上加霜。
-    # 只在路数够多时才探测（1-2 路本来就没多少可省的），探测本身有成本。
-    if len(plan["queries"]) > _RAG_FALLBACK_ROUTE_CAP and not await _remote_rag_available():
+    #
+    # 2026-12-20：本机 CPU RAG 支持关掉交叉编码器重排（HDW_RAG_RERANK=false，
+    # 按 RRF 融合分排序）后，单次本机检索从 ~10.5s 降到 ~0.2s，这里压路数的
+    # 收益只剩提示词大小（2 路 × 8 条 = 16 条证据），不再是为了躲 10 秒延迟。
+    #
+    # 远端可用性**这一轮只探一次**：
+    #   · 不可用 → 压路数（原有逻辑），并且下面的检索直接走本机——不再让每一路
+    #     都去撞一次远端连接超时（HDW_RAG_CONNECT_TIMEOUT，默认 3s；路数越多等越久）；
+    #   · 可用 → 照常先远端、单路失败再落到本机。
+    remote_available: bool | None = None
+    if settings.rag_remote_urls:
+        remote_available = await _remote_rag_available()
+    if len(plan["queries"]) > _RAG_FALLBACK_ROUTE_CAP and remote_available is False:
         _dropped = len(plan["queries"]) - _RAG_FALLBACK_ROUTE_CAP
         plan["queries"] = plan["queries"][:_RAG_FALLBACK_ROUTE_CAP]
         plan["reason"] = (
@@ -2922,7 +3132,14 @@ async def _retrieve_planned(
     # 注意结果要按下标回填——`gather` 保序，但仍显式带上 round_index，
     # 免得以后有人改了写法把轮次对应关系弄错。
     outcomes = await asyncio.gather(
-        *(_retrieve(query, int(plan["top_k"])) for query in plan["queries"]),
+        *(
+            _retrieve(
+                query,
+                int(plan["top_k"]),
+                allow_remote=remote_available is not False,
+            )
+            for query in plan["queries"]
+        ),
         return_exceptions=True,
     )
     for round_index, (query, outcome) in enumerate(zip(plan["queries"], outcomes), 1):
@@ -3859,8 +4076,17 @@ async def _graph_health() -> dict[str, Any]:
         return {"status": "unavailable", "error": str(exc)}
 
 
-async def _retrieve(question: str, top_k: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+async def _retrieve(
+    question: str,
+    top_k: int,
+    *,
+    allow_remote: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     urls, remote_urls = _rag_route_order()
+    if not allow_remote:
+        # 本轮已经探到远端不可用：直接走本机，不再给每一路白等一次连接超时
+        # （HDW_RAG_CONNECT_TIMEOUT，默认 3s）。
+        urls = [url for url in urls if url not in remote_urls]
     errors: list[str] = []
     timeout = httpx.Timeout(settings.rag_timeout, connect=settings.rag_connect_timeout)
     async with httpx.AsyncClient(timeout=timeout) as client:
@@ -4880,7 +5106,7 @@ async def _llm_answer(
                 prompt,
                 temperature=0.2,
                 reasoning_effort=completion_reasoning_effort,
-                max_tokens=settings.llm_max_tokens,
+                max_tokens=_max_tokens_from_settings(selected_mode),
                 chat_template_kwargs=chat_template_kwargs,
                 thinking_budget_tokens=thinking_budget_tokens,
                 thinking_enabled=(
@@ -4895,7 +5121,7 @@ async def _llm_answer(
                 result,
                 temperature=0.2,
                 reasoning_effort=completion_reasoning_effort,
-                max_tokens=settings.llm_max_tokens,
+                max_tokens=_max_tokens_from_settings(selected_mode),
                 chat_template_kwargs=chat_template_kwargs,
                 thinking_budget_tokens=thinking_budget_tokens,
                 thinking_enabled=(
@@ -5372,6 +5598,124 @@ async def delete_conversation(
     return {"deleted": True, "id": conversation_id}
 
 
+# ── 备忘录接口 ────────────────────────────────────────────────────
+# nginx 的 `location /api/` 会无差别转发到本服务，所以这里写成 `/memo`
+# 就自动挂在 `/api/memo` 下，WebUI 与手表端都能直接调，不用改路由。
+# 鉴权与隔离都是现有那套：`_current_user` + `user["code"]`。
+
+
+@app.get("/memo")
+async def list_memos(x_hdw_session: str | None = Header(default=None)) -> dict[str, Any]:
+    user = _current_user(x_hdw_session)
+    root = _user_memo_root(user["code"])
+    memos: list[dict[str, Any]] = []
+    try:
+        if root.is_dir():
+            for directory in root.iterdir():
+                if not directory.is_dir() or not _MEMO_ID_RE.fullmatch(directory.name):
+                    continue
+                meta_path = directory / "meta.json"
+                if not meta_path.is_file():
+                    continue
+                try:
+                    data = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if isinstance(data, dict):
+                    memos.append(_memo_summary(directory.name, data))
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail=f"memo unavailable: {exc}") from exc
+    memos.sort(key=lambda item: item["updated_at"] or "", reverse=True)
+    return {"memos": memos}
+
+
+@app.post("/memo")
+async def create_memo(
+    payload: MemoPayload,
+    x_hdw_session: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user = _current_user(x_hdw_session)
+    memo_id = uuid.uuid4().hex
+    memo = _write_memo(user["code"], memo_id, payload)
+    return {"memo": _memo_detail(memo_id, memo)}
+
+
+@app.get("/memo/{memo_id}")
+async def get_memo(
+    memo_id: str,
+    x_hdw_session: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user = _current_user(x_hdw_session)
+    return {"memo": _memo_detail(memo_id, _read_memo(user["code"], memo_id))}
+
+
+@app.put("/memo/{memo_id}")
+async def update_memo(
+    memo_id: str,
+    payload: MemoPayload,
+    x_hdw_session: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user = _current_user(x_hdw_session)
+    # 先读一次：不存在要 404，存在则保留原始创建时间。
+    existing = _read_memo(user["code"], memo_id)
+    memo = _write_memo(
+        user["code"],
+        memo_id,
+        payload,
+        created_at=existing.get("created_at") or None,
+    )
+    return {"memo": _memo_detail(memo_id, memo)}
+
+
+@app.delete("/memo/{memo_id}")
+async def delete_memo(
+    memo_id: str,
+    x_hdw_session: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user = _current_user(x_hdw_session)
+    directory = _memo_dir(user["code"], memo_id)
+    if not (directory / "meta.json").is_file():
+        raise HTTPException(status_code=404, detail="memo not found")
+    with _memo_lock:
+        try:
+            shutil.rmtree(directory)
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail=f"memo delete failed: {exc}") from exc
+    return {"deleted": True, "id": memo_id}
+
+
+@app.get("/memo/{memo_id}/image/{index}")
+async def get_memo_image(
+    memo_id: str,
+    index: int,
+    x_hdw_session: str | None = Header(default=None),
+) -> Response:
+    """图片字节。`<img src>` 发不出会话头，所以客户端要用 XHR 带 X-HDW-Session 取、
+    再转成 blob URL —— 这条接口就是为那个用法准备的，不做匿名直链。"""
+    user = _current_user(x_hdw_session)
+    memo = _read_memo(user["code"], memo_id)
+    images = memo.get("images") or []
+    if index < 0 or index >= len(images):
+        raise HTTPException(status_code=404, detail="image not found")
+    entry = images[index] if isinstance(images[index], dict) else {}
+    filename = str(entry.get("file") or "")
+    # meta.json 是我们自己写的，但仍然当成不可信输入：只认我们自己生成的命名。
+    if not re.fullmatch(r"img-\d+\.(jpg|png|webp|gif)", filename):
+        raise HTTPException(status_code=500, detail="memo image entry is invalid")
+    path = _memo_dir(user["code"], memo_id) / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="image not found")
+    try:
+        content = path.read_bytes()
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail=f"memo image unreadable: {exc}") from exc
+    return Response(
+        content=content,
+        media_type=str(entry.get("mime_type") or "application/octet-stream"),
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
 @app.get("/v1/models")
 async def list_models(
     authorization: str | None = Header(default=None),
@@ -5396,6 +5740,70 @@ async def list_models(
 # 连接当死连接掐掉。实测就发生过一次：服务端返回 200，前端的 fetch
 # 却在 77 秒时被拒（"Load failed"）。
 _SSE_HEARTBEAT = float(os.getenv("HDW_SSE_HEARTBEAT", "5"))
+
+
+# ── 答案短期缓存 + 断流找回 ────────────────────────────────────────────
+#
+# **要解决的问题**：答案的唯一副本就是那条 SSE 流。客户端断流时（刷新页面、
+# 网络切换、中间代理掐连接），`_stream_until` 用 `asyncio.shield` 让 LLM 照常
+# 跑完，然后**把答案丢掉** —— 用户白等一场。实测过：服务端日志打出
+# `POST /qa/query 200 OK`，客户端却在第 79 秒拿到 `Load failed`。
+#
+# **为什么是缓存、而不是"把答案写进会话"**：`PUT /conversations/{id}` 是
+# messages 的**全量替换**（见 ConversationPayload），服务端补写的答案会被
+# 客户端下一次保存直接冲掉。短期缓存 + 客户端主动取回，完全避开这个冲突。
+#
+# **为什么可以放进程内**：qa-api 是单进程 uvicorn（`uvicorn app.main:app`，
+# 没有 `--workers`）。⚠ **一旦加了 --workers，这里会静默失效** —— 取回请求
+# 可能落到另一个进程上，表现为"偶尔找不回"。届时要么换共享存储，要么把
+# worker 数钉死为 1。
+#
+# 只存内存、不落盘：答案里是厂内数据，没必要在磁盘上多留一份。
+_ANSWER_CACHE: OrderedDict = OrderedDict()
+_ANSWER_CACHE_LOCK = threading.Lock()
+_ANSWER_CACHE_MAX = int(os.getenv("HDW_QA_ANSWER_CACHE", "32"))
+_ANSWER_TTL = float(os.getenv("HDW_QA_ANSWER_TTL", "600"))
+
+
+def _remember_answer(
+    request_id: str | None, user_code: str, result: dict[str, Any]
+) -> None:
+    """把算好的答案按 request_id 存下来，供断流的客户端取回。"""
+    key = str(request_id or "").strip()
+    if not key:
+        # 老调用方不带 request_id：不缓存，行为与改动前完全一致。
+        return
+    with _ANSWER_CACHE_LOCK:
+        _ANSWER_CACHE[key] = {
+            "user_code": user_code,
+            "result": result,
+            "ts": time.time(),
+        }
+        _ANSWER_CACHE.move_to_end(key)
+        while len(_ANSWER_CACHE) > _ANSWER_CACHE_MAX:
+            _ANSWER_CACHE.popitem(last=False)
+
+
+def _recall_answer(request_id: str, user_code: str) -> dict[str, Any] | None:
+    """取回答案，取不到返回 None。
+
+    **必须校验 user_code。** 不带这一条，任何拿到（或猜到）request_id 的人
+    都能读到别人的答案 —— 而这里装的正是厂内问答的内容。
+    """
+    key = str(request_id or "").strip()
+    if not key:
+        return None
+    with _ANSWER_CACHE_LOCK:
+        entry = _ANSWER_CACHE.get(key)
+        if entry is None:
+            return None
+        if time.time() - entry["ts"] > _ANSWER_TTL:
+            _ANSWER_CACHE.pop(key, None)
+            return None
+        if entry["user_code"] != user_code:
+            return None
+        return entry["result"]
+
 
 async def _stream_until(
     task: "asyncio.Task[Any]", queue: "asyncio.Queue[dict[str, Any]]"
@@ -5501,8 +5909,17 @@ async def _qa_pipeline(
         history = history[:-1]
 
     yield {"stage": "generate", "label": "生成回答", "evidence": len(contexts)}
-    answer_task = asyncio.create_task(
-        _answer(
+
+    async def _answer_and_remember() -> dict[str, Any]:
+        """跑生成，然后把答案存进短期缓存供断流找回。
+
+        **`_remember_answer` 和 `result["rag"]` 都必须在这个任务内部**，
+        不能写在外层 `_stream_until` 循环结束之后 —— 客户端断流时，外层生成器
+        会在 `yield` 处被取消，循环后面的代码**根本不会执行**，而那恰恰是
+        唯一需要缓存的场景（`shield` 让本任务照常跑完，答案却没人收）。
+        `rag_info` 在任务创建前就补全了 vision/clock，可以安全在这里闭包引用。
+        """
+        answer = await _answer(
             question,
             contexts,
             req.reasoning_effort,
@@ -5528,7 +5945,11 @@ async def _qa_pipeline(
             progress=progress,
             now=now,
         )
-    )
+        answer["rag"] = rag_info
+        _remember_answer(req.request_id, user["code"], answer)
+        return answer
+
+    answer_task = asyncio.create_task(_answer_and_remember())
     # 生成阶段本身没有中间产物，但图谱查询和历史选留都在这个任务里，
     # 它们各自的进度同样要实时转发（历史选留要跑一次模型调用）。
     async for event in _stream_until(answer_task, queue):
@@ -5536,7 +5957,6 @@ async def _qa_pipeline(
             result = event["__result__"]
         else:
             yield event
-    result["rag"] = rag_info
     yield {"result": result}
 
 
@@ -5605,6 +6025,32 @@ async def qa_query(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.get("/qa/recover")
+async def qa_recover(
+    request_id: str = Query(min_length=1, max_length=64),
+    authorization: str | None = Header(default=None),
+    x_hdw_session: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """断流之后取回这次问答的答案。
+
+    客户端在流中断后轮询这里（见 `_remember_answer` 上方的说明）。与 `/qa/query`
+    的两点不同，都值得留意：
+
+    · **404 是常态，不是异常。** 服务端很可能还在生成 —— `shield` 保住了任务，
+      它会跑到底并把答案写进缓存。所以调用方要有耐心、要轮询，别试一次就放弃。
+      真正该报错的只有"轮询到超时仍取不到"。
+    · **必须带会话**，且与当初提问的是同一个 user_code（`_recall_answer` 校验）。
+      这一个接口返回的是**已经算好的完整答案**，漏了校验就等于开了一个
+      按 id 遍历别人答案的口子。
+    """
+    _check_auth(authorization)
+    user = _current_user(x_hdw_session)
+    result = _recall_answer(request_id, user["code"])
+    if result is None:
+        raise HTTPException(status_code=404, detail="答案还没生成好，或缓存已过期")
+    return {"result": result}
 
 
 @app.post("/internal/qa/query")

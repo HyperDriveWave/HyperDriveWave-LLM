@@ -8,7 +8,7 @@ HyperDriveWave 是一个面向工业场景的私有化知识问答系统。它�
 <项目根>
 ```
 
-本文档以当前代码和 Compose 配置为准，更新时间：2026-10-01。未来接手本项目的开发者或 AI 应先读本文档，再读 `架构.md`，最后以 `Configs/docker-compose.yml` 和各服务的 Dockerfile 为实际运行依据。
+本文档以当前代码和 Compose 配置为准，更新时间：2026-12-20。未来接手本项目的开发者或 AI 应先读本文档，再读 `架构.md`，最后以 `Configs/docker-compose.yml` 和各服务的 Dockerfile 为实际运行依据。
 
 ## 1. 设计原则
 
@@ -263,7 +263,7 @@ HyperDriveWave/
 - `llama`：当前 `llama.cpp` 本地推理入口，由 `hyperdrivewave-llama.service` 管理，提供 OpenAI 兼容接口。
 - `FreeToken`：保留的旧推理引擎，只有显式启用 `legacy-freetoken` profile 才会启动 `hdw-llm`。
 - `RAG_Service`：加载 BGE-M3、BGE reranker 和 Zvec，提供 `/search`、`/health`、`/admin/reindex`；常态 CPU 运行，维护任务临时切换 CUDA。
-- `RAG_Service/remote-compose.yml`：远端双 GPU RAG 部署文件；GPU 0 监听 `8001`，GPU 1 监听 `8003`，两个容器使用独立 zvec 副本。
+- `RAG_Service/remote-compose.yml`：远端 RAG 部署文件；**单节点**，一个容器占 GPU 0、监听 `8001`。（一台机器只跑一个节点，扩容请加机器而不是加容器。）
 
 ### 4.5 `HDW_Knowledge/MinerU`
 
@@ -323,15 +323,20 @@ Action
 ### 4.9 `HDW_Frontend`
 
 - `industrial-webui`：当前用户入口，包含聊天、历史记录、知识库入库、图谱、模型管理、外网访问、MCP 页面、思维深度和主题切换。
+  **`/Memo` 是独立的备忘录页**（另一个文件 `memo.html`，不并进 `index.html`）：在这里写 Markdown / 上传 .md / 发图片，手表端的「备忘录」App 读同一个账号的内容。
 - `FRP`：公网隧道资产（配置、二进制、证书、systemd 单元）。详见 `HDW_Frontend/FRP/README_FRP.md`。
 - `open-webui`：保留的上游 WebUI，当前不是主入口。
 
 `industrial-webui/nginx.conf` 的代理关系（8080 明文与 8443 TLS 共用同一组 location 规则）：
 
 ```text
-/api/*            -> hdw-qa-api
+/api/*            -> hdw-qa-api     （含 /api/memo*，备忘录接口）
 /api/knowledge/* -> hdw-ingest
 /api/mcp/*       -> hdw-mcp
+
+/Memo            -> 独立备忘录页（精确匹配，不走 SPA 回退）
+/app             -> 手表安装包分发页（问答 + 备忘录两个包）
+/app/hdw-app.apk  /  /app/hdw-memo.apk  -> 各自的 APK（附件下载）
 ```
 
 控制中心的页面与权限：
@@ -575,22 +580,21 @@ RTSP、thermal、lstm、alarm、edge_device、custom_rule 这类。后续继续�
 
 ```text
 QA API
-  ├─ 请求 1 -> <远端RAG主机IP>:8001 -> 远端 GPU 0
-  ├─ 请求 2 -> <远端RAG主机IP>:8003 -> 远端 GPU 1
-  ├─ 请求 3 -> <远端RAG主机IP>:8001
-  └─ ...
-       远端当前节点失败 -> 尝试另一个远端节点
-       远端全部失败     -> http://hdw-rag:8001（本机 CPU fallback）
+  └─ 请求 -> <远端RAG主机IP>:8001 -> 远端 GPU 0
+       远端节点失败 -> http://hdw-rag:8001（本机 CPU fallback）
 ```
 
-两个远端容器均使用相同的 `bge-m3`、`bge-reranker-v2-m3`、`chunks.jsonl`
-和知识库内容，但各自绑定一张物理 GPU，并各自使用独立的 zvec 索引目录：
+**远端只跑一个 RAG 节点**（2026-10-29 起；原来的"双 GPU 起两个容器、主站轮询
+8001/8003"模式已删除）。它使用 `bge-m3`、`bge-reranker-v2-m3` 和同一份
+`chunks.jsonl`，自己的 zvec 索引目录：
 
 ```text
 远端主机：<远端RAG主机IP>
-├── hdw-rag-gpu0 -> GPU 0 -> :8001
-└── hdw-rag-gpu1 -> GPU 1 -> :8003
+└── hdw-rag-gpu0 -> GPU 0 -> :8001
 ```
+
+要扩容就**再部署一台机器**，在 `HDW_RAG_REMOTE_URLS` 里加地址；
+不要在同一台机器上叠第二个容器——单卡上两个容器互相抢显存，只会更慢。
 
 主项目的 `hdw-rag` 必须保留。它既是本机入库链路使用的 RAG 服务，也是远端
 不可用时的最后检索后备。远端 RAG 不参与本机文档入库，避免在索引尚未同步时
@@ -603,8 +607,8 @@ cd <项目根>
 SSHPASS='远端SSH密码' bash Scripts/sync_remote_rag.sh
 ```
 
-脚本只上传新的 `HDW_Runtime/rag/chunks.jsonl`，并分别请求两个远端节点执行
-`/admin/reindex`；模型权重不会重复上传。两个重建任务都成功后才返回成功。
+脚本只上传新的 `HDW_Runtime/rag/chunks.jsonl`，再请求远端节点执行
+`/admin/reindex`；模型权重不会重复上传。远端重建成功后才返回成功。
 
 ### 7.2 本地推理的故障边界
 
@@ -1349,8 +1353,8 @@ bash Scripts/deploy_remote_rag.sh --dry-run     # 只生成 compose 不启动
 HDW_RAG_REMOTE_URLS=http://<远端IP>:8001
 ```
 
-单卡远端只监听 8001，若主站仍列着 8003，每次问答都会有一半请求打到不存在的端口，
-每个都要吃一次 `HDW_RAG_CONNECT_TIMEOUT`（默认 3s）。
+远端是**单节点**，主站这一行只应有一个地址。多写一个（例如历史的 8003）会让
+一半查询打到不存在的端口，每个都要吃一次 `HDW_RAG_CONNECT_TIMEOUT`（默认 3s）。
 
 然后回主站推数据并重建远端索引：
 
@@ -2430,9 +2434,10 @@ Qwen + RAG + reranker + Zvec + Neo4j + MinerU + WebUI + 文件会话
 | `HDW_HISTORY_SELECT_MAX_TURNS` | 最多把最近多少轮交给选择器；更早的一律丢弃（近因策略，也让选择器输入有上界），默认 20 |
 | `HDW_SSE_HEARTBEAT` | SSE 心跳间隔秒数，默认 5；防止长连接被代理掐断（仅代码默认值，compose 未透传） |
 | `HDW_RAG_DEVICE` | 常态 RAG 使用 CPU 或 GPU；WebUI 维护重建时由覆盖文件临时设为 `cuda` |
+| `HDW_RAG_RERANK` | 交叉编码器重排开关（代码默认 `true`）。**CPU 上 50 条候选要 10~14 秒**（同一次检索里 embed ~0.1s、zvec ~0.04s），是「远端 RAG 不可用 → 退回本机 CPU」那条路的唯一瓶颈；`HDW_RAG_DEVICE=cpu` 的部署设为 `false`——改为按混合检索的 RRF 融合分排序（单次 ~68ms，与 NPU_RAG 本地库同思路：无交叉编码器，靠 RRF + 图谱上下文补偿）。`.env.example` 默认 `false`；`deploy.sh` 会按 `HDW_RAG_DEVICE` 自动写（cpu→false / cuda→true） |
 | `HDW_LLM_BASE_URL` | QA API 使用的 LLM 地址 |
 | `HDW_RAG_BASE_URL` | QA API 使用的 RAG 地址 |
-| `HDW_RAG_REMOTE_URLS` | 远端 RAG 地址列表，逗号分隔，QA 按轮询调用，当前为 `<远端RAG主机IP>:8001,8003` |
+| `HDW_RAG_REMOTE_URLS` | 远端 RAG 地址列表，逗号分隔，QA 按轮询调用。**一台远端机一个节点**，当前只有 `<远端RAG主机IP>:8001`；扩容请加机器，不要在同一台机器上叠第二个容器 |
 | `HDW_RAG_CONNECT_TIMEOUT` | RAG 建立连接超时；远端不可达时用于快速进入下一个节点或本机 fallback |
 | `HDW_RAG_HEALTH_TIMEOUT` | QA `/health` 检查单个 RAG 节点的超时 |
 | `HDW_MCP_TIMEOUT` | MCP 工具的读取超时，默认 60。**必须大于工具内部最慢的那次抓取**——日志工具要等 LIEMS 门户，它自己的 read timeout 就是 30 秒；超时设小了会抢先切断，工具已备好的失败原因一个字都传不回来 |
@@ -2548,9 +2553,9 @@ bash Scripts/deploy_verify.sh --deep   # 额外做重启演练
       「实际跑的」不是同一个模型。
 - [ ] **MinerU 镜像里确实烧进了模型**：`docker exec hdw-mineru ls /root/.cache/modelscope`。
       它是在**镜像构建期**下载的，不在宿主挂载里，漏了要到真解析文档时才发现。
-- [ ] **远端 RAG 的 URL 条数与实际卡数一致**。单卡远端只监听 8001，
-      主站若还列着 8003，每次问答都有一半请求打到不存在的端口、
-      每个吃一次 `HDW_RAG_CONNECT_TIMEOUT`（默认 3s）。
+- [ ] **远端 RAG 的 URL 条数与实际节点数一致**（一台机一个节点）。
+        远端只监听 8001，主站若还列着 8003，每次问答都有一半请求打到不存在的端口、
+        每个吃一次 `HDW_RAG_CONNECT_TIMEOUT`（默认 3s）。
 - [ ] **模型权重三件套字节数正确**（`fetch_models.sh` 的清单是唯一事实源）。
 - [ ] **第三方依赖就位**（`fetch_vendors.sh --check-only`）。缺 MinerU 会导致
       `hdw-mineru` 镜像构建失败，缺 aora-bot 会导致 WebUI 情绪球加载不出来。

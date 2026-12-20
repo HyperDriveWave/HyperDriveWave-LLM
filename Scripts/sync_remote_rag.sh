@@ -55,22 +55,21 @@ else
 fi
 
 job_id="sync-$(date +%s)"
-declare -a pids=()
+# **串行**触发，一个跑完再下一个。
+# 原来是全都丢到后台 `&` 并发跑 —— 2026-10-23 正是并发重建把远端 CUDA 打崩、
+# 进而把 GPU 拖下总线，整机只能物理断电收场。现在的部署是"一台机一个节点"，
+# 并发本来也没什么收益，串行是纯保险。
 declare -a urls=()
 IFS=',' read -r -a urls <<< "$REMOTE_RAG_URLS"
+failed=0
 for url in "${urls[@]}"; do
   url="${url%/}"
   [ -n "$url" ] || continue
+  echo "rebuilding ${url} …"
   curl --fail --silent --show-error --max-time 0 \
     -H 'Content-Type: application/json' \
     -d "{\"job_id\":\"$job_id\"}" \
-    "$url/admin/reindex" &
-  pids+=("$!")
-done
-
-failed=0
-for pid in "${pids[@]}"; do
-  wait "$pid" || failed=1
+    "${url}/admin/reindex" || failed=1
 done
 if [ "$failed" -ne 0 ]; then
   echo "remote RAG reindex failed" >&2

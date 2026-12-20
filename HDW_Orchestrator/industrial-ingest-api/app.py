@@ -87,6 +87,11 @@ auth_store = AuthStore(AUTH_CSV_PATH, AUTH_SECRET)
 class IngestRequest(BaseModel):
     document_ids: list[str] = Field(default_factory=list)
     full_rebuild: bool = False
+    # 默认复用 MinerU 已解析的产物：入库是按整库重建的，若每次都把所有 PDF/DOCX
+    # 重新送进 MinerU，等于为了一个新文件把上百份旧文档的版面分析重跑一遍。
+    # 复用是按「文件名 + 大小 + sha256」核对的，内容变了照样重解析。
+    # 需要强制重解析（比如换了 MinerU 模型/参数）时传 false。
+    reuse_mineru_cache: bool = True
 
 
 def require_user(x_hdw_session: str | None) -> dict[str, str]:
@@ -1443,7 +1448,10 @@ def ingest(
         thread = threading.Thread(
             target=_run_ingest,
             args=(job_id, document_ids),
-            kwargs={"full_rebuild": req.full_rebuild},
+            kwargs={
+                "full_rebuild": req.full_rebuild,
+                "reuse_mineru_cache": req.reuse_mineru_cache,
+            },
             daemon=True,
         )
         thread.start()

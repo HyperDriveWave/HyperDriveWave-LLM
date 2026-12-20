@@ -11,6 +11,12 @@ import httpx
 # llama.cpp 的 chat 解析失败。这是标定值：调大更不易复读但更易跑题。
 _PRESENCE_PENALTY = float(os.getenv("HDW_LLM_PRESENCE_PENALTY", "0.3"))
 
+# 本地推理服务如果开了 --api-key（比如这个 llama-server 同时给公网 /LLM-API/
+# 用，必须带鉴权），qa-api 的离线 profile 原来构造客户端时不传 api_key，
+# 请求会 401。这里给本地地址补一个环境变量兜底；在线 profile 自己显式传
+# api_key，不受影响。
+_LOCAL_LLM_HOSTS = ("host.docker.internal", "127.0.0.1", "localhost")
+
 
 @dataclass(frozen=True)
 class LLMResult:
@@ -36,7 +42,10 @@ class OpenAICompatibleClient:
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
-        self.api_key = api_key.strip()
+        resolved_key = api_key.strip()
+        if not resolved_key and any(host in self.base_url for host in _LOCAL_LLM_HOSTS):
+            resolved_key = os.getenv("HDW_LOCAL_LLM_API_KEY", "").strip()
+        self.api_key = resolved_key
         self.timeout = timeout
 
     @property

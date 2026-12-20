@@ -1,0 +1,709 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- 独立的备忘录页。**刻意不嵌进主 WebUI**：问答界面是生产入口，
+     任何一次为该页面改动 index.html 都可能把问答带坏。这里自成一个文件，
+     只共用 /lib/markdown.js 和后端 /api/memo。 -->
+<meta name="robots" content="noindex, nofollow, noarchive">
+<title>备忘录 · HyperDriveWave</title>
+<style>
+  :root{
+    --page:#f7f8fa; --surface:#fff; --surface-soft:#fbfcfd; --line:#e0e4e9;
+    --ink:#1d232b; --muted:#737b86; --faint:#9aa3ad;
+    --blue:#2f6fed; --blue-soft:#eaf1ff; --danger:#c94343;
+  }
+  :root[data-theme="night"]{
+    --page:#151a22; --surface:#1b222c; --surface-soft:#1e2630; --line:#303945;
+    --ink:#edf1f5; --muted:#a8b1bc; --faint:#78828e;
+    --blue:#76a7ff; --blue-soft:#1d2a3f; --danger:#ff8a8a;
+  }
+  *{ box-sizing:border-box; }
+  html,body{ height:100%; margin:0; }
+  body{
+    background:var(--page); color:var(--ink);
+    font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  }
+  button,input,textarea{ font:inherit; color:inherit; }
+  button{ cursor:pointer; }
+  [hidden]{ display:none !important; }
+
+  .btn{
+    min-height:34px; padding:6px 14px; border:1px solid var(--line); border-radius:7px;
+    background:var(--surface); color:var(--ink);
+  }
+  .btn:hover{ border-color:var(--blue); }
+  .btn:disabled{ opacity:.5; cursor:not-allowed; }
+  .btn.primary{ background:var(--blue); border-color:var(--blue); color:#fff; font-weight:600; }
+  .btn.danger{ color:var(--danger); border-color:var(--danger); background:transparent; }
+  .field{
+    width:100%; min-height:34px; padding:7px 10px; border:1px solid var(--line);
+    border-radius:7px; background:var(--surface); outline:none;
+  }
+  .field:focus{ border-color:var(--blue); }
+
+  /* ── 登录 ── */
+  #loginView{ height:100%; display:flex; align-items:center; justify-content:center; padding:24px; }
+  .login-card{
+    width:100%; max-width:340px; padding:24px; border:1px solid var(--line);
+    border-radius:12px; background:var(--surface); box-shadow:0 8px 30px rgba(0,0,0,.08);
+  }
+  .login-card h1{ margin:0 0 6px; font-size:19px; }
+  .login-card p{ margin:0 0 16px; color:var(--muted); font-size:12px; }
+  .login-card .field{ margin-bottom:12px; }
+  .login-error{ min-height:18px; color:var(--danger); font-size:12px; }
+
+  /* ── 主体 ── */
+  #appView{ height:100%; display:flex; flex-direction:column; }
+  header.topbar{
+    display:flex; align-items:center; gap:12px; padding:10px 18px;
+    border-bottom:1px solid var(--line); background:var(--surface);
+  }
+  header.topbar h1{ margin:0; font-size:16px; font-weight:650; }
+  header.topbar .spacer{ flex:1; }
+  header.topbar .who{ color:var(--muted); font-size:12px; }
+
+  main.layout{
+    flex:1; min-height:0; display:grid;
+    grid-template-columns:minmax(240px,320px) minmax(0,1fr); gap:18px; padding:16px 18px 18px;
+  }
+  .pane{
+    min-height:0; display:flex; flex-direction:column;
+    border:1px solid var(--line); border-radius:10px; background:var(--surface); overflow:hidden;
+  }
+  .pane-head{
+    display:flex; align-items:center; gap:8px; padding:10px 12px;
+    border-bottom:1px solid var(--line); background:var(--surface-soft);
+  }
+  .pane-head strong{ font-size:13px; }
+  .pane-body{ flex:1; min-height:0; overflow:auto; padding:10px 12px; }
+
+  .memo-item{
+    display:block; width:100%; text-align:left; padding:10px 11px; margin-bottom:8px;
+    border:1px solid var(--line); border-radius:8px; background:var(--surface);
+  }
+  .memo-item:hover{ border-color:var(--blue); }
+  .memo-item.is-active{ border-color:var(--blue); background:var(--blue-soft); }
+  .memo-item .t{ font-weight:650; font-size:13px; display:block; margin-bottom:2px; }
+  .memo-item .m{ color:var(--faint); font-size:11px; display:block; }
+  .memo-item .x{
+    color:var(--muted); font-size:12px; margin-top:5px;
+    display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
+  }
+  .empty{ color:var(--faint); font-size:12px; padding:14px 4px; }
+
+  .editor{ flex:1; min-height:0; display:flex; flex-direction:column; padding:12px; gap:10px; }
+  .editor .row{ display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .editor textarea{
+    flex:1; min-height:180px; resize:none; padding:10px 11px; border:1px solid var(--line);
+    border-radius:8px; background:var(--surface); outline:none; line-height:1.65;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:13px;
+  }
+  .editor textarea:focus{ border-color:var(--blue); }
+  .preview{
+    flex:1; min-height:180px; overflow:auto; padding:12px 14px;
+    border:1px solid var(--line); border-radius:8px; background:var(--surface);
+  }
+  .preview h1,.preview h2,.preview h3,.preview h4{ line-height:1.35; margin:.7em 0 .4em; }
+  .preview h1{ font-size:20px; } .preview h2{ font-size:17px; } .preview h3{ font-size:15px; }
+  .preview p{ margin:.45em 0; }
+  .preview ul,.preview ol{ margin:.45em 0; padding-left:1.5em; }
+  .preview code{ background:var(--surface-soft); border:1px solid var(--line); border-radius:4px; padding:1px 4px; font-size:12px; }
+  .preview pre{ background:var(--surface-soft); border:1px solid var(--line); border-radius:6px; padding:10px; overflow:auto; }
+  .preview pre code{ border:0; background:none; padding:0; }
+  .preview blockquote{ margin:.5em 0; padding:.2em .9em; border-left:3px solid var(--line); color:var(--muted); }
+  .preview table{ border-collapse:collapse; width:100%; font-size:12px; }
+  .preview th,.preview td{ border:1px solid var(--line); padding:5px 7px; text-align:left; }
+  .preview a{ color:var(--blue); }
+
+  .thumbs{ display:flex; gap:8px; flex-wrap:wrap; }
+  .thumb{ position:relative; width:76px; height:76px; border:1px solid var(--line); border-radius:8px; overflow:hidden; background:var(--surface-soft); }
+  .thumb img{ width:100%; height:100%; object-fit:cover; display:block; }
+  .thumb button{
+    position:absolute; top:2px; right:2px; width:20px; height:20px; padding:0; line-height:1;
+    border:0; border-radius:50%; background:rgba(0,0,0,.6); color:#fff; font-size:12px;
+  }
+  .status{ min-height:20px; color:var(--muted); font-size:12px; }
+  .status.is-error{ color:var(--danger); }
+  .status.is-ok{ color:var(--blue); }
+
+  @media (max-width: 820px){
+    main.layout{ grid-template-columns:1fr; grid-template-rows:minmax(160px,220px) minmax(0,1fr); }
+  }
+</style>
+</head>
+<body>
+
+<section id="loginView" hidden>
+  <form class="login-card" id="loginForm">
+    <h1>备忘录</h1>
+    <p>用与问答系统相同的账号登录码进入。手表端用同一个账号就能看到这些便签。</p>
+    <input id="loginCode" class="field" type="text" inputmode="numeric" autocomplete="username"
+           placeholder="登录码" aria-label="登录码" required>
+    <button class="btn primary" type="submit" id="loginSubmit" style="width:100%">登录</button>
+    <div class="login-error" id="loginError"></div>
+  </form>
+</section>
+
+<section id="appView" hidden>
+  <header class="topbar">
+    <h1>备忘录</h1>
+    <span class="who" id="whoAmI"></span>
+    <span class="spacer"></span>
+    <button class="btn" type="button" id="refreshButton">刷新</button>
+    <button class="btn" type="button" id="logoutButton">退出</button>
+  </header>
+
+  <main class="layout">
+    <section class="pane" aria-label="便签列表">
+      <div class="pane-head">
+        <strong>便签</strong>
+        <span class="spacer" style="flex:1"></span>
+        <button class="btn primary" type="button" id="newButton">＋ 新建</button>
+      </div>
+      <div class="pane-body">
+        <input id="searchInput" class="field" type="search" placeholder="搜索标题或正文" style="margin-bottom:10px">
+        <div id="memoList"><div class="empty">加载中…</div></div>
+      </div>
+    </section>
+
+    <section class="pane" aria-label="编辑">
+      <div class="pane-head">
+        <strong id="editorTitle">新建便签</strong>
+        <span class="spacer" style="flex:1"></span>
+        <span class="who" id="editorMeta"></span>
+      </div>
+      <div class="editor">
+        <input id="titleInput" class="field" type="text" maxlength="200" placeholder="标题">
+
+        <div class="row">
+          <button class="btn" type="button" id="uploadMdButton">上传 .md</button>
+          <input id="mdFileInput" type="file" accept=".md,.markdown,text/markdown" hidden>
+          <button class="btn" type="button" id="pickImageButton">添加图片</button>
+          <input id="imageFileInput" type="file" accept="image/*" multiple hidden>
+          <button class="btn" type="button" id="togglePreviewButton">预览</button>
+          <span class="spacer" style="flex:1"></span>
+          <button class="btn danger" type="button" id="deleteButton" hidden>删除</button>
+          <button class="btn primary" type="button" id="saveButton">保存</button>
+        </div>
+
+        <textarea id="bodyInput" placeholder="用 Markdown 写正文；表格、列表、代码块都支持。"></textarea>
+        <div id="previewPane" class="preview" hidden></div>
+
+        <div id="thumbs" class="thumbs"></div>
+        <div id="statusLine" class="status"></div>
+      </div>
+    </section>
+  </main>
+</section>
+
+<script src="/lib/markdown.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var SESSION_KEY = "hdw-auth-session";   // 与主 WebUI 同一个键：登录一次两边都认
+  var MAX_IMAGES = 20;                    // 与后端 MemoPayload.images 的 max_length 对齐
+  var MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+  var MAX_BODY_BYTES = 2 * 1024 * 1024;   // 与后端 _MAX_MEMO_BODY_BYTES 对齐
+
+  var state = {
+    session: "",
+    user: null,
+    memos: [],
+    activeId: "",
+    images: [],          // [{name, mime_type, data_url}]
+    previewing: false,
+    saving: false,
+    filter: ""
+  };
+
+  function $(id) { return document.getElementById(id); }
+  function esc(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+  function setStatus(text, kind) {
+    var el = $("statusLine");
+    el.textContent = text || "";
+    el.className = "status" + (kind ? " is-" + kind : "");
+  }
+  function fmtTime(iso) {
+    if (!iso) return "";
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    var pad = function (n) { return n < 10 ? "0" + n : String(n); };
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) +
+      " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+
+  // ── 主题：沿用主 WebUI 的 localStorage 键，D/N/A ──
+  function applyTheme() {
+    var mode = localStorage.getItem("hdw-theme-mode") || "A";
+    var night = mode === "N";
+    if (mode === "A") {
+      var h = new Date().getHours();
+      night = h < 6 || h >= 19;
+    }
+    document.documentElement.setAttribute("data-theme", night ? "night" : "day");
+  }
+
+  // ── 网络 ──
+  function api(path) { return "/api" + path; }
+
+  function request(method, path, body) {
+    return fetch(api(path), {
+      method: method,
+      headers: (function () {
+        var headers = {};
+        if (state.session) headers["X-HDW-Session"] = state.session;
+        if (body !== undefined) headers["Content-Type"] = "application/json";
+        return headers;
+      })(),
+      body: body === undefined ? undefined : JSON.stringify(body)
+    }).then(function (response) {
+      return response.text().then(function (text) {
+        var data = null;
+        if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
+        if (!response.ok) {
+          var detail = data && data.detail ? data.detail : (text || response.statusText);
+          var error = new Error(String(detail).slice(0, 300));
+          error.status = response.status;
+          throw error;
+        }
+        return data || {};
+      });
+    });
+  }
+
+  /** 取图片二进制。`<img src>` 发不出会话头，所以必须先 XHR 再转 data URL。 */
+  function fetchImageDataUrl(memoId, index) {
+    return fetch(api("/memo/" + encodeURIComponent(memoId) + "/image/" + index), {
+      headers: state.session ? { "X-HDW-Session": state.session } : {}
+    }).then(function (response) {
+      if (!response.ok) throw new Error("图片读取失败：" + response.status);
+      return response.blob();
+    }).then(function (blob) {
+      return new Promise(function (resolve, reject) {
+        var reader = new FileReader();
+        reader.onload = function () { resolve(String(reader.result || "")); };
+        reader.onerror = function () { reject(new Error("图片转换失败")); };
+        reader.readAsDataURL(blob);
+      });
+    });
+  }
+
+  // ── 登录 ──
+  function showLogin(message) {
+    $("appView").hidden = true;
+    $("loginView").hidden = false;
+    $("loginError").textContent = message || "";
+  }
+
+  function enterApp() {
+    $("loginView").hidden = true;
+    $("appView").hidden = false;
+    $("whoAmI").textContent = state.user
+      ? (state.user.name || state.user.code) + (state.user.role === "admin" ? "（管理员）" : "")
+      : "";
+    loadMemos();
+  }
+
+  function doLogin(code) {
+    $("loginSubmit").disabled = true;
+    $("loginError").textContent = "";
+    return fetch(api("/auth/login"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: code })
+    }).then(function (response) {
+      return response.json().then(function (data) {
+        if (!response.ok) throw new Error(data && data.detail ? data.detail : "登录失败");
+        return data;
+      });
+    }).then(function (data) {
+      state.session = data.session || "";
+      state.user = data.user || null;
+      localStorage.setItem(SESSION_KEY, state.session);
+      enterApp();
+    }).catch(function (error) {
+      localStorage.removeItem(SESSION_KEY);
+      state.session = "";
+      showLogin("登录失败：" + error.message);
+    }).then(function () {
+      $("loginSubmit").disabled = false;
+    });
+  }
+
+  function restoreSession() {
+    var saved = localStorage.getItem(SESSION_KEY) || "";
+    if (!saved) { showLogin(""); return; }
+    state.session = saved;
+    request("GET", "/auth/me").then(function (data) {
+      state.user = data.user || null;
+      enterApp();
+    }).catch(function () {
+      localStorage.removeItem(SESSION_KEY);
+      state.session = "";
+      showLogin("登录已过期，请重新输入登录码。");
+    });
+  }
+
+  // ── 列表 ──
+  function loadMemos() {
+    return request("GET", "/memo").then(function (data) {
+      state.memos = data.memos || [];
+      renderList();
+      if (state.activeId && !findMemo(state.activeId)) {
+        startNew();
+      }
+    }).catch(function (error) {
+      if (error.status === 401) { onSessionLost(); return; }
+      $("memoList").innerHTML = '<div class="empty">读取失败：' + esc(error.message) + "</div>";
+    });
+  }
+
+  function findMemo(id) {
+    for (var i = 0; i < state.memos.length; i++) {
+      if (state.memos[i].id === id) return state.memos[i];
+    }
+    return null;
+  }
+
+  function renderList() {
+    var box = $("memoList");
+    var keyword = state.filter.trim().toLowerCase();
+    var rows = state.memos.filter(function (memo) {
+      if (!keyword) return true;
+      var hay = ((memo.title || "") + " " + (memo.excerpt || "")).toLowerCase();
+      return hay.indexOf(keyword) >= 0;
+    });
+    if (!rows.length) {
+      box.innerHTML = '<div class="empty">' + (state.memos.length ? "没有匹配的便签" : "还没有便签，点右上角「新建」写第一条。") + "</div>";
+      return;
+    }
+    box.innerHTML = rows.map(function (memo) {
+      var active = memo.id === state.activeId ? " is-active" : "";
+      var meta = fmtTime(memo.updated_at) +
+        (memo.image_count ? " · " + memo.image_count + " 张图" : "") +
+        (memo.chars ? " · " + memo.chars + " 字" : "");
+      return '<button type="button" class="memo-item' + active + '" data-id="' + esc(memo.id) + '">' +
+        '<span class="t">' + esc(memo.title) + "</span>" +
+        '<span class="m">' + esc(meta) + "</span>" +
+        '<span class="x">' + esc(memo.excerpt || "") + "</span>" +
+        "</button>";
+    }).join("");
+  }
+
+  // ── 编辑 ──
+  function setEditorEnabled(enabled) {
+    ["titleInput", "bodyInput", "saveButton", "uploadMdButton", "pickImageButton", "togglePreviewButton"]
+      .forEach(function (id) { $(id).disabled = !enabled; });
+    $("deleteButton").disabled = !enabled;
+  }
+
+  function startNew() {
+    state.activeId = "";
+    state.images = [];
+    state.previewing = false;
+    $("editorTitle").textContent = "新建便签";
+    $("editorMeta").textContent = "";
+    $("titleInput").value = "";
+    $("bodyInput").value = "";
+    $("previewPane").hidden = true;
+    $("bodyInput").hidden = false;
+    $("togglePreviewButton").textContent = "预览";
+    $("deleteButton").hidden = true;
+    setEditorEnabled(true);
+    renderThumbs();
+    renderList();
+    setStatus("");
+  }
+
+  function openMemo(id) {
+    setStatus("读取中…");
+    setEditorEnabled(false);
+    request("GET", "/memo/" + encodeURIComponent(id)).then(function (data) {
+      var memo = data.memo || {};
+      state.activeId = memo.id || id;
+      state.images = [];
+      $("editorTitle").textContent = "编辑便签";
+      $("editorMeta").textContent = fmtTime(memo.updated_at);
+      $("titleInput").value = memo.title || "";
+      $("bodyInput").value = memo.body_md || "";
+      $("deleteButton").hidden = false;
+      state.previewing = false;
+      $("previewPane").hidden = true;
+      $("bodyInput").hidden = false;
+      $("togglePreviewButton").textContent = "预览";
+      setEditorEnabled(true);
+      renderList();
+      setStatus("");
+
+      var count = (memo.images || []).length;
+      if (!count) { renderThumbs(); return; }
+      setStatus("正在载入 " + count + " 张图片…");
+      var chain = Promise.resolve();
+      (memo.images || []).forEach(function (entry, index) {
+        chain = chain.then(function () {
+          return fetchImageDataUrl(state.activeId, index).then(function (dataUrl) {
+            state.images.push({
+              name: entry.name || ("image-" + index),
+              mime_type: entry.mime_type || "image/jpeg",
+              data_url: dataUrl
+            });
+            renderThumbs();
+          }).catch(function () {
+            // 单张图失败不该让整条便签打不开
+          });
+        });
+      });
+      chain.then(function () { setStatus(""); });
+    }).catch(function (error) {
+      setEditorEnabled(true);
+      if (error.status === 401) { onSessionLost(); return; }
+      setStatus("读取失败：" + error.message, "error");
+    });
+  }
+
+  function renderThumbs() {
+    var box = $("thumbs");
+    if (!state.images.length) { box.innerHTML = ""; return; }
+    box.innerHTML = state.images.map(function (image, index) {
+      return '<div class="thumb"><img alt="" src="' + esc(image.data_url) + '">' +
+        '<button type="button" data-remove="' + index + '" aria-label="移除图片">×</button></div>';
+    }).join("");
+  }
+
+  function togglePreview() {
+    state.previewing = !state.previewing;
+    if (state.previewing) {
+      var renderer = window.HDWMarkdown;
+      $("previewPane").innerHTML = renderer
+        ? renderer.render($("bodyInput").value || "")
+        : "<p>" + esc($("bodyInput").value || "") + "</p>";
+      $("previewPane").hidden = false;
+      $("bodyInput").hidden = true;
+      $("togglePreviewButton").textContent = "编辑";
+    } else {
+      $("previewPane").hidden = true;
+      $("bodyInput").hidden = false;
+      $("togglePreviewButton").textContent = "预览";
+    }
+  }
+
+  function readAsText(file) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(String(reader.result || "")); };
+      reader.onerror = function () { reject(new Error("读取文件失败")); };
+      reader.readAsText(file, "utf-8");
+    });
+  }
+
+  function readAsDataUrl(file) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(String(reader.result || "")); };
+      reader.onerror = function () { reject(new Error("读取图片失败")); };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function handleMarkdownFile(file) {
+    if (!file) return;
+    if (!/\.(md|markdown)$/i.test(file.name)) {
+      setStatus("只支持 .md / .markdown 文件", "error");
+      return;
+    }
+    if (file.size > MAX_BODY_BYTES) {
+      setStatus("文档超过 2 MB，无法保存", "error");
+      return;
+    }
+    setStatus("读取 Markdown…");
+    readAsText(file).then(function (text) {
+      if (!state.activeId && !$("titleInput").value.trim()) {
+        $("titleInput").value = file.name.replace(/\.(md|markdown)$/i, "");
+      }
+      $("bodyInput").value = text;
+      if (state.previewing) togglePreview();   // 刷新预览内容
+      setStatus("已读入 " + text.length + " 字，确认后点「保存」", "ok");
+    }).catch(function (error) {
+      setStatus(error.message, "error");
+    });
+  }
+
+  function handleImageFiles(files) {
+    var list = Array.prototype.slice.call(files || []);
+    if (!list.length) return;
+    var room = MAX_IMAGES - state.images.length;
+    if (room <= 0) { setStatus("最多 " + MAX_IMAGES + " 张图片", "error"); return; }
+    var accepted = 0;
+    var chain = Promise.resolve();
+    list.slice(0, room).forEach(function (file) {
+      if (!/^image\//.test(file.type)) return;
+      if (file.size > MAX_IMAGE_BYTES) { setStatus("单张图片不能超过 10 MB", "error"); return; }
+      accepted += 1;
+      chain = chain.then(function () {
+        return readAsDataUrl(file).then(function (dataUrl) {
+          state.images.push({
+            name: file.name || "image",
+            mime_type: file.type || "image/jpeg",
+            data_url: dataUrl
+          });
+          renderThumbs();
+        });
+      });
+    });
+    chain.then(function () {
+      if (accepted) setStatus("已添加 " + accepted + " 张图片，记得保存", "ok");
+    });
+  }
+
+  function saveMemo() {
+    if (state.saving) return;
+    var title = $("titleInput").value.trim();
+    var body = $("bodyInput").value;
+    if (!title && !body.trim() && !state.images.length) {
+      setStatus("标题、正文、图片至少要有一项", "error");
+      return;
+    }
+    if (new Blob([body]).size > MAX_BODY_BYTES) {
+      setStatus("正文超过 2 MB，无法保存", "error");
+      return;
+    }
+    state.saving = true;
+    $("saveButton").disabled = true;
+    setStatus("保存中…");
+
+    var payload = {
+      title: title,
+      body_md: body,
+      images: state.images.map(function (image) {
+        return { name: image.name, mime_type: image.mime_type, data_url: image.data_url };
+      })
+    };
+    var isNew = !state.activeId;
+    var path = isNew ? "/memo" : "/memo/" + encodeURIComponent(state.activeId);
+
+    request(isNew ? "POST" : "PUT", path, payload).then(function (data) {
+      var memo = data.memo || {};
+      state.activeId = memo.id || state.activeId;
+      $("editorTitle").textContent = "编辑便签";
+      $("deleteButton").hidden = false;
+      $("editorMeta").textContent = fmtTime(memo.updated_at);
+      setStatus("已保存", "ok");
+      return loadMemos();
+    }).catch(function (error) {
+      if (error.status === 401) { onSessionLost(); return; }
+      setStatus("保存失败：" + error.message, "error");
+    }).then(function () {
+      state.saving = false;
+      $("saveButton").disabled = false;
+    });
+  }
+
+  function deleteMemo() {
+    if (!state.activeId) return;
+    if (!window.confirm("删除这条便签？手表端也会看不到它。")) return;
+    setStatus("删除中…");
+    request("DELETE", "/memo/" + encodeURIComponent(state.activeId)).then(function () {
+      startNew();
+      setStatus("已删除", "ok");
+      return loadMemos();
+    }).catch(function (error) {
+      if (error.status === 401) { onSessionLost(); return; }
+      setStatus("删除失败：" + error.message, "error");
+    });
+  }
+
+  function onSessionLost() {
+    localStorage.removeItem(SESSION_KEY);
+    state.session = "";
+    state.user = null;
+    showLogin("登录已过期，请重新输入登录码。");
+  }
+
+  // ── 事件绑定 ──
+  $("loginForm").addEventListener("submit", function (event) {
+    event.preventDefault();
+    var code = $("loginCode").value.trim();
+    if (!code) { $("loginError").textContent = "请输入登录码"; return; }
+    doLogin(code);
+  });
+  $("logoutButton").addEventListener("click", function () {
+    onSessionLost();
+    $("loginCode").value = "";
+  });
+  $("refreshButton").addEventListener("click", function () {
+    loadMemos().then(function () {
+      if (state.activeId) openMemo(state.activeId);
+    });
+  });
+  $("newButton").addEventListener("click", startNew);
+  $("saveButton").addEventListener("click", saveMemo);
+  $("deleteButton").addEventListener("click", deleteMemo);
+  $("togglePreviewButton").addEventListener("click", togglePreview);
+  $("uploadMdButton").addEventListener("click", function () { $("mdFileInput").click(); });
+  $("pickImageButton").addEventListener("click", function () { $("imageFileInput").click(); });
+  $("mdFileInput").addEventListener("change", function (event) {
+    handleMarkdownFile(event.target.files && event.target.files[0]);
+    event.target.value = "";
+  });
+  $("imageFileInput").addEventListener("change", function (event) {
+    handleImageFiles(event.target.files);
+    event.target.value = "";
+  });
+  $("searchInput").addEventListener("input", function (event) {
+    state.filter = event.target.value || "";
+    renderList();
+  });
+  $("memoList").addEventListener("click", function (event) {
+    var item = event.target.closest ? event.target.closest("[data-id]") : null;
+    if (!item) return;
+    var id = item.getAttribute("data-id");
+    if (!id || id === state.activeId) return;
+    openMemo(id);
+  });
+  $("thumbs").addEventListener("click", function (event) {
+    var button = event.target.closest ? event.target.closest("[data-remove]") : null;
+    if (!button) return;
+    var index = Number(button.getAttribute("data-remove"));
+    if (index >= 0 && index < state.images.length) {
+      state.images.splice(index, 1);
+      renderThumbs();
+      setStatus("已移除 1 张图片，记得保存", "ok");
+    }
+  });
+  // 拖入 .md 或图片
+  ["dragover", "drop"].forEach(function (name) {
+    document.addEventListener(name, function (event) { event.preventDefault(); });
+  });
+  document.addEventListener("drop", function (event) {
+    if ($("appView").hidden) return;
+    var files = event.dataTransfer && event.dataTransfer.files;
+    if (!files || !files.length) return;
+    if (/\.(md|markdown)$/i.test(files[0].name)) {
+      handleMarkdownFile(files[0]);
+    } else {
+      handleImageFiles(files);
+    }
+  });
+  // Ctrl/Cmd+S 保存
+  document.addEventListener("keydown", function (event) {
+    if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === "s") {
+      if ($("appView").hidden) return;
+      event.preventDefault();
+      saveMemo();
+    }
+  });
+
+  applyTheme();
+  startNew();
+  restoreSession();
+})();
+</script>
+</body>
+</html>

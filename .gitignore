@@ -56,6 +56,13 @@ HDW_Frontend/FRP/bin/frps
 
 # 员工工号 + 姓名花名册（个人信息，且被登录流程直接使用）
 HDW_Security/auth/auth.csv
+# **光写上面那一条不够。** gitignore 是按名字精确匹配的，`auth.csv.bak-*`
+# 这类备份会漏网 —— 而它的内容就是一份完整的全员名册。
+# 2026-10-06 改 auth.csv 加 999 时，我建的备份就正好踩在这上面：
+# `git status` 里它以未跟踪身份露出来，任何一次 `git add -A` 都会把
+# 一百个人的工号姓名推上去。和 `Configs/.env.bak*` 是同一类坑。
+# 这里用 `auth.csv.*` 覆盖各种备份命名，不影响同目录的 auth.py。
+HDW_Security/auth/auth.csv.*
 
 # TLS 私钥与公网隧道认证
 HDW_Frontend/FRP/certs/
@@ -163,6 +170,24 @@ node_modules/
 dist/
 build/
 target/
+
+# ═══════════════════════════════════════════════════════════════
+# 六之二、安卓 APK —— 本机专用，不进版本库
+# ═══════════════════════════════════════════════════════════════
+
+# 480×480 工业屏用的问答客户端（见 app/README.md）。用户要求整个目录不推送。
+#
+# **必须是带前导斜杠的 `/app/`，绝不能写成裸 `app/`。**
+# gitignore 里不含斜杠的模式会匹配**任意深度**：裸写 `app/` 会连
+#   HDW_Orchestrator/industrial-qa-api/app/{__init__,config,main}.py  ← 已跟踪，会被
+#                                                                       静默变成"新增即忽略"
+#   HDW_Inference/llama/llama.cpp-upstream/examples/llama.android/app/
+# 等 30+ 个同名目录一起吞掉。已实测确认过这个差异（探针：裸写命中一片，锚定写零命中）。
+# 加这一条时务必连带确认 `git check-ignore -v <路径>` 的结果指向本行。
+/app/
+# 手表「备忘录」客户端：同样是构建产物目录（APK、build/、生成的 config.xml）。
+# 它的工具链与签名密钥**复用** ../app/，所以这个目录里只有源码和资源。
+/app-memo/
 
 # ═══════════════════════════════════════════════════════════════
 # 七、备份与临时

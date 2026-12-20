@@ -91,6 +91,8 @@ PRIVATE_HOST_KEYS = {
     # 变成「<…，如 <私有IP>>」这种嵌套占位符。
     "HDW_WEBUI_BIND": "<本机内网网卡地址>",
     "HDW_FRP_PUBLIC_HOST": "<中转机公网地址>",
+    # /LLM-API/ 反代的上游（远端 llama-server）。原本写死在 nginx.conf 里，已挪到 .env。
+    "HDW_LLM_API_UPSTREAM": "http://<远端LLM主机IP>:8080",
 }
 
 # 兜底：注释里出现的私有地址也一并收敛。键值那一层由 PRIVATE_HOST_KEYS 处理，

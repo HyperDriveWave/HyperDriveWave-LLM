@@ -748,6 +748,19 @@ if [ -z "$(env_get "$ENV_FILE" HDW_RAG_REMOTE_URLS || true)" ]; then
   env_set "$ENV_FILE" HDW_RAG_REMOTE_URLS ""
 fi
 
+# 交叉编码器重排开关由 RAG 设备推导：CPU 上 50 条候选要 10~14 秒
+# （同一次检索里 embed ~0.1s、zvec ~0.04s，重排是唯一的大头）——远端 RAG 不可用
+# 退回本机 CPU 时，本地知识库就成了整条问答链路的瓶颈。
+# 所以 CPU 部署关掉（按混合检索的 RRF 融合分排序，单次 ~68ms）；GPU 部署保持开
+# （重排 50 条 ~0.8s）。
+# **用 env_set 而不是 env_set_if_empty**：.env.example 里有这个键（默认 false），
+# 新机器从它复制出的 .env 非空——if_empty 会永远不生效，切换设备后也会留旧值。
+_rag_device="$(env_get "$ENV_FILE" HDW_RAG_DEVICE || true)"
+case "${_rag_device:-cpu}" in
+  cpu) env_set "$ENV_FILE" HDW_RAG_RERANK "false" ;;
+  *)   env_set "$ENV_FILE" HDW_RAG_RERANK "true"  ;;
+esac
+
 info ".env 已更新（HDW_WEBUI_BIND=$BIND_IP，绝对路径覆盖已清除）"
 
 # ── model-config/config.json ──

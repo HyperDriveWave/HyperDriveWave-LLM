@@ -230,6 +230,8 @@ def parse_tree(input_root: Path, output_root: Path, progress_path: Path | None =
         message="等待 MinerU 解析",
     )
     written: list[Path] = []
+    reused_count = 0
+    parsed_count = 0
     for index, source in enumerate(sources, start=1):
         progress_documents[source.name] = {"status": "running", "percent": 0}
         _write_progress(
@@ -249,6 +251,7 @@ def parse_tree(input_root: Path, output_root: Path, progress_path: Path | None =
             if reused:
                 shutil.copy2(reused, target)
                 written.append(target)
+                reused_count += 1
                 print(f"reused MinerU output: {source.name}")
             else:
                 result = _post_mineru(source)
@@ -258,6 +261,7 @@ def parse_tree(input_root: Path, output_root: Path, progress_path: Path | None =
                 _write_text(target, md_content)
                 _write_text(target.with_suffix(".mineru.json"), json.dumps(result, ensure_ascii=False, indent=2))
                 written.append(target)
+                parsed_count += 1
         progress_documents[source.name] = {"status": "completed", "percent": 100}
         _write_progress(
             progress_path,
@@ -265,8 +269,17 @@ def parse_tree(input_root: Path, output_root: Path, progress_path: Path | None =
             total=len(sources),
             current_document=source.name,
             documents=progress_documents,
-            message=f"解析完成：{source.name}",
+            message=(
+                f"解析完成：{source.name}"
+                f"（复用 {reused_count} 篇 / 新解析 {parsed_count} 篇）"
+                if REUSE_MINERU_CACHE
+                else f"解析完成：{source.name}"
+            ),
         )
+    print(
+        f"MinerU 汇总：复用 {reused_count} 篇，新解析 {parsed_count} 篇"
+        + ("" if REUSE_MINERU_CACHE else f"（未开启复用，输入 {len(sources)} 篇）")
+    )
     return written
 
 

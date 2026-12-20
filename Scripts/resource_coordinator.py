@@ -29,6 +29,11 @@ SOCKET_PATH = Path(
     )
 )
 LLAMA_UNIT = os.getenv("HDW_LLAMA_SYSTEMD_UNIT", "hyperdrivewave-llama.service")
+# 本地推理也可以是一个独立的 docker 容器（不是 compose 管的那几个 hdw-llama*）。
+# 设了它，入库的 prepare/restore 就用 `docker stop/start` 停/起这个容器：
+#   prepare → 先停它，把显存腾给 RAG/MinerU；restore → 先把 RAG/MinerU 切回 CPU，再起它。
+# 没设它时行为不变（宿主 systemd 单元，或容器化 llama 部署里的「不归协调器管」）。
+LLAMA_CONTAINER = os.getenv("HDW_LLAMA_CONTAINER", "").strip()
 
 # ── 两种部署形态，协调器要区别对待 ───────────────────────────────
 #
@@ -50,6 +55,15 @@ LLAMA_UNIT = os.getenv("HDW_LLAMA_SYSTEMD_UNIT", "hyperdrivewave-llama.service")
 # 判据用 `.env` 的 `HDW_RAG_DEVICE`：它是「RAG 跑在哪个设备上」的唯一事实源。
 # 主站是 `cpu`（需要腾挪），常驻 GPU 的部署是 `cuda`（不需要）。
 RAG_ON_PERMANENT_GPU = os.getenv("HDW_RAG_DEVICE", "cpu").strip().lower() == "cuda"
+# 第三种形态：**RAG/MinerU 固定在 CPU** —— 机器上的 GPU 全部分给了别的服务
+# （比如 LLM 独占一张卡、其余卡归别的项目），没有任何卡可以借给 RAG。
+# 此时上面两套逻辑都不对：
+#   · 按「主站模式」走 `_compose(gpu=True)` 会按 .env 的 HDW_RAG_GPU 把 RAG/MinerU
+#     绑到某张卡上——共享机器上那就是抢别人的卡（或撞 OOM）；
+#   · `expected_device="cuda"` 对 CPU 上的 RAG 永远等不到，入库会直接卡死/失败。
+# 所以给一个显式开关：开了以后 prepare/restore 不碰 GPU、不重建容器，
+# 只确认 RAG/MinerU 活着（且确实是 cpu）。
+RAG_CPU_ONLY = os.getenv("HDW_RAG_CPU_ONLY", "false").strip().lower() == "true"
 # 宿主有没有 llama 单元可管。容器化 llama 的部署里没有（HDW_SKIP_LOCAL_LLM=true）。
 HOST_LLAMA_MANAGED = os.getenv("HDW_SKIP_LOCAL_LLM", "false").strip().lower() != "true"
 FRPC_UNIT = os.getenv("HDW_FRP_SYSTEMD_UNIT", "hyperdrivewave-frpc.service")
@@ -60,13 +74,21 @@ FRPC_UNIT = os.getenv("HDW_FRP_SYSTEMD_UNIT", "hyperdrivewave-frpc.service")
 # 单元里都没有），所以事实上等于写死。改了 HDW_LLAMA_PORT 之后，
 # 协调器的 /switch-llm、GPU 抢占、健康探测会全部指向旧端口。
 LLAMA_PORT = os.getenv("HDW_LLAMA_PORT", "1919")
+# 主机同样由 HDW_LLAMA_HOST 推导，不写死 127.0.0.1。
+# 原来地址里的 host 是硬编码的：把 llama 绑到 docker 网桥的网关地址（只允许容器
+# 访问、挡住局域网）之后，127.0.0.1 就不通了，而 OPERATION_TIMEOUT=0 意味着这里会
+# **无限等待且不报错** —— 2026-10-23 入库任务就是这样卡在 92% 十分钟以上。
+# 0.0.0.0 是监听地址，不能拿来连，回落到环回。
+LLAMA_HOST = os.getenv("HDW_LLAMA_HOST", "127.0.0.1").strip() or "127.0.0.1"
+if LLAMA_HOST in {"0.0.0.0", "::", "[::]"}:
+    LLAMA_HOST = "127.0.0.1"
 LLAMA_HEALTH_URL = os.getenv(
     "HDW_LLAMA_HEALTH_URL",
-    f"http://127.0.0.1:{LLAMA_PORT}/health",
+    f"http://{LLAMA_HOST}:{LLAMA_PORT}/health",
 )
 LLAMA_PROPS_URL = os.getenv(
     "HDW_LLAMA_PROPS_URL",
-    f"http://127.0.0.1:{LLAMA_PORT}/props",
+    f"http://{LLAMA_HOST}:{LLAMA_PORT}/props",
 )
 MODEL_CONFIG_PATH = Path(
     os.getenv(
@@ -86,6 +108,11 @@ MINERU_HEALTH_URL = os.getenv(
     f"http://127.0.0.1:{os.getenv('HDW_MINERU_PORT', '8002')}/health",
 )
 OPERATION_TIMEOUT = float(os.getenv("HDW_MAINTENANCE_TIMEOUT", "0"))
+# 健康等待另给一个看门狗。主站把 OPERATION_TIMEOUT 设成 0（无限），本意是
+# 让耗时的入库/同步别被掐断；但同一条无限等待也套在了「服务起没起来」上，
+# 于是**地址配错 = 永久挂起**，且日志里只有一行 POST /restore，看不出在等什么。
+# 服务健康最多等这么久，超时就明确报错（宁可失败也不要静默卡死）。
+HEALTH_TIMEOUT = float(os.getenv("HDW_HEALTH_TIMEOUT", "900"))
 
 state_lock = RLock()
 operation_lock = RLock()
@@ -129,13 +156,24 @@ def _unit_active(unit: str) -> bool:
     ).returncode == 0
 
 
-def _wait_until(predicate, description: str) -> None:
+def _container_running(name: str) -> bool:
+    result = subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.Running}}", name],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode == 0 and result.stdout.strip() == "true"
+
+
+def _wait_until(predicate, description: str, timeout: float | None = None) -> None:
     started = time.monotonic()
+    limit = OPERATION_TIMEOUT if timeout is None else timeout
     while True:
         if predicate():
             return
-        if OPERATION_TIMEOUT > 0 and time.monotonic() - started >= OPERATION_TIMEOUT:
-            raise RuntimeError(f"等待超时：{description}")
+        if limit > 0 and time.monotonic() - started >= limit:
+            raise RuntimeError(f"等待超时（{limit:.0f}s）：{description}")
         time.sleep(1)
 
 
@@ -151,7 +189,7 @@ def _wait_http(url: str, expected_device: str | None = None) -> dict[str, object
         except Exception:
             return False
 
-    _wait_until(ready, f"{url} {expected_device or 'healthy'}")
+    _wait_until(ready, f"{url} {expected_device or 'healthy'}", timeout=HEALTH_TIMEOUT)
     with urlopen(url, timeout=5) as response:
         return json.loads(response.read().decode("utf-8"))
 
@@ -412,6 +450,15 @@ def _verify_gpu_container(service: str, code: str) -> None:
 
 
 def _stop_llama() -> None:
+    if LLAMA_CONTAINER:
+        if not _container_running(LLAMA_CONTAINER):
+            return
+        _run(["docker", "stop", LLAMA_CONTAINER])
+        _wait_until(
+            lambda: not _container_running(LLAMA_CONTAINER),
+            f"{LLAMA_CONTAINER} 停止",
+        )
+        return
     if not _unit_active(LLAMA_UNIT):
         return
     _run(["systemctl", "--user", "stop", LLAMA_UNIT])
@@ -419,6 +466,11 @@ def _stop_llama() -> None:
 
 
 def _start_llama() -> None:
+    if LLAMA_CONTAINER:
+        if not _container_running(LLAMA_CONTAINER):
+            _run(["docker", "start", LLAMA_CONTAINER])
+        _wait_http(LLAMA_HEALTH_URL)
+        return
     if not HOST_LLAMA_MANAGED:
         # 容器化 llama 的部署：宿主没有这个单元。硬去 enable --now 会：
         #   1) 拉起的二进制在老发行版上根本跑不起来；2) 就算起来了，
@@ -433,7 +485,9 @@ def _start_llama() -> None:
 def _restore_locked() -> dict[str, object]:
     # ⚠ 这里**不要**无条件 `_compose(gpu=False)`：在 RAG 常驻 GPU 的部署上，
     # 那等于把 RAG 悄悄降级成 CPU，而且没有任何报错——下次提问才发现变慢。
-    if RAG_ON_PERMANENT_GPU:
+    if RAG_CPU_ONLY:
+        rag = _wait_http(RAG_HEALTH_URL, expected_device="cpu")
+    elif RAG_ON_PERMANENT_GPU:
         rag = _wait_http(RAG_HEALTH_URL, expected_device="cuda")
     else:
         _compose(gpu=False)
@@ -450,6 +504,13 @@ def prepare() -> dict[str, object]:
             return _snapshot()
         _set_state("preparing")
         try:
+            if RAG_CPU_ONLY:
+                # 固定 CPU：没有卡可以让出来，不停 llama、不重建容器、不要求 cuda，
+                # 只确认 RAG/MinerU 活着且确实在 cpu 上。
+                rag = _wait_http(RAG_HEALTH_URL, expected_device="cpu")
+                mineru = _wait_http(MINERU_HEALTH_URL)
+                _set_state("prepared")
+                return {"mode": "prepared", "rag": rag, "mineru": mineru}
             _stop_llama()
             # 常驻 GPU 时不用重建容器——但**下面的 GPU 校验照做**：
             # 那一步能在"RAG 不知何时掉了 GPU"时立刻抓住，而不是等用户发现变慢。
